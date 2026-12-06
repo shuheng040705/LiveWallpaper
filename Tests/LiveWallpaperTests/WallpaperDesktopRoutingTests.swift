@@ -25,7 +25,7 @@ final class WallpaperDesktopRoutingTests: XCTestCase {
     }
 
     @MainActor
-    func testPassiveSceneAndVideoInstallOneDesktopRouterAndReleaseItOnStop() throws {
+    func testPassiveSceneAndVideoDoNotInstallStageManagerBlockingDesktopRouter() throws {
         _ = NSApplication.shared
         let screen = try XCTUnwrap(NSScreen.main)
         let desktop = DesktopWindow(screen: screen)
@@ -39,14 +39,12 @@ final class WallpaperDesktopRoutingTests: XCTestCase {
         for (renderer, input) in cases {
             renderer.attach(to: host)
             renderer.start()
-            weak var original = input()
-            XCTAssertNotNil(original)
+            XCTAssertNil(input())
             renderer.pause()
             renderer.resume()
-            XCTAssertTrue(input() === original)
+            XCTAssertNil(input())
             renderer.stop()
             XCTAssertNil(input())
-            XCTAssertNil(original)
         }
     }
 

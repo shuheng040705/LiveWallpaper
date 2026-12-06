@@ -75,6 +75,7 @@ final class WallpaperHotspotPanel: NSPanel {
     }
 
     func setReceivingClicks(_ enabled: Bool) {
+        ignoresMouseEvents = !enabled
         if enabled {
             if !isVisible { orderFrontRegardless() }
         } else {
@@ -84,7 +85,9 @@ final class WallpaperHotspotPanel: NSPanel {
     }
 
     override func close() {
+        ignoresMouseEvents = true
         (contentView as? ClickSurface)?.cancelPress()
+        orderOut(nil)
         super.close()
     }
 }

@@ -7,6 +7,7 @@ final class WallpaperDesktopInput {
     private let hitTest: ((CGPoint, @escaping (Bool) -> Void) -> Void)?
     private let onPointer: ((WallpaperPointerPhase, CGPoint, Int) -> Void)?
     private let isEnabled: () -> Bool
+    private let capturesRevealedDesktop: Bool
     private lazy var gestures = WallpaperDesktopGestures { [weak self] phase, point, count in
         self?.forward(phase, at: point, clickCount: count)
     }
@@ -19,6 +20,9 @@ final class WallpaperDesktopInput {
     private var nextHoverCheck = 0.0
     private var nextIconRead = 0.0
     private var iconFrames: [CGRect] = []
+    private var externalPressActive = false
+    private var postDragIconRefresh: DispatchWorkItem?
+    private var lastLoggedPanelState: (count: Int, axTrusted: Bool, icons: Int)?
     private static let systemModifiers: NSEvent.ModifierFlags = [.shift, .option, .control, .command]
 
     static var stageManagerEnabled: Bool {
@@ -26,16 +30,18 @@ final class WallpaperDesktopInput {
     }
 
     init(view: NSView, isEnabled: @escaping () -> Bool,
+         capturesRevealedDesktop: Bool = false,
          hitTest: ((CGPoint, @escaping (Bool) -> Void) -> Void)? = nil,
          onPointer: ((WallpaperPointerPhase, CGPoint, Int) -> Void)? = nil) {
         self.view = view
         self.isEnabled = isEnabled
+        self.capturesRevealedDesktop = capturesRevealedDesktop
         self.hitTest = hitTest
         self.onPointer = onPointer
-        // Passive wallpapers only follow desktop state and modifier changes.
-        // They do not need cursor motion, drag tracking or a content hit test.
+        // Passive wallpapers only follow desktop state and modifier changes, plus external
+        // press/release so desktop icon/widget drags are never blocked by hotspot panels.
         let movement: NSEvent.EventTypeMask = onPointer == nil ? [.flagsChanged] : [.mouseMoved, .flagsChanged]
-        let observed: NSEvent.EventTypeMask = onPointer == nil ? [.leftMouseUp] : [.leftMouseDown, .leftMouseUp, .leftMouseDragged]
+        let observed: NSEvent.EventTypeMask = onPointer == nil ? [.leftMouseDown, .leftMouseUp] : [.leftMouseDown, .leftMouseUp, .leftMouseDragged]
         monitor = NSEvent.addGlobalMonitorForEvents(matching: observed.union(movement)) { [weak self] event in
             if event.type == .mouseMoved || event.type == .flagsChanged { self?.hoverChanged(event) }
             else { self?.handle(event) }
@@ -72,6 +78,9 @@ final class WallpaperDesktopInput {
 
     func invalidateHotspots() {
         gestures.reset()
+        postDragIconRefresh?.cancel()
+        postDragIconRefresh = nil
+        externalPressActive = false
         nextIconRead = 0
         iconFrames.removeAll()
         setPanels([])
@@ -97,10 +106,55 @@ final class WallpaperDesktopInput {
 
     private var panelNumbers: Set<Int> { Set(panels.filter(\.isVisible).map(\.windowNumber)) }
 
+    static func shouldSuspendPanelsForExternalPress(pressedButtons: Int, trackingPanel: Bool, externalPress: Bool) -> Bool {
+        !trackingPanel && (externalPress || pressedButtons != 0)
+    }
+
+    private func suspendPanelsForExternalPress() {
+        externalPressActive = true
+        postDragIconRefresh?.cancel()
+        postDragIconRefresh = nil
+        for panel in panels {
+            panel.setReceivingClicks(false)
+        }
+    }
+
+    private func schedulePostDragRefresh() {
+        nextIconRead = 0
+        postDragIconRefresh?.cancel()
+        // Finder may briefly animate a dropped desktop icon snapping onto the grid;
+        // re-read icon frames once more after the drop settles so cutouts match.
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.postDragIconRefresh = nil
+            self.nextIconRead = 0
+            self.refresh()
+        }
+        postDragIconRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
     private func refresh() {
         guard let screen = activeScreen else { invalidateHotspots(); return }
         // A local press owns its drags and release even across a window change.
         guard !gestures.isTrackingPanel else { return }
+        guard capturesRevealedDesktop else {
+            setPanels([])
+            clearCoveredHover(on: screen)
+            return
+        }
+        if NSEvent.pressedMouseButtons == 0 {
+            externalPressActive = false
+        }
+        // While another app (e.g. Finder dragging a desktop icon, widget or file) holds
+        // the mouse button, keep hotspot panels completely out of WindowServer's drag hit-test.
+        if Self.shouldSuspendPanelsForExternalPress(pressedButtons: NSEvent.pressedMouseButtons,
+                                                    trackingPanel: gestures.isTrackingPanel,
+                                                    externalPress: externalPressActive) {
+            for panel in panels { panel.setReceivingClicks(false) }
+            clearCoveredHover(on: screen)
+            return
+        }
         guard Self.stageManagerEnabled, NSEvent.modifierFlags.intersection(Self.systemModifiers).isEmpty,
               let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]],
               let display = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
@@ -109,7 +163,13 @@ final class WallpaperDesktopInput {
             clearCoveredHover(on: screen)
             return
         }
-        let protected = desktopItemFrames(on: screen, windows: windows)
+        let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
+        let now = ProcessInfo.processInfo.systemUptime
+        if now >= nextIconRead {
+            nextIconRead = now + 1
+            iconFrames = Self.finderIconFrames(mainHeight: mainHeight)
+        }
+        let protected = Self.desktopItemWindowFrames(windows, display: screen.frame, mainHeight: mainHeight) + iconFrames
         // The Dock, menu bar and Stage Manager shelf receive clicks above this panel.
         // The unused portions of their screen edges still belong to the wallpaper.
         setPanels(Self.uncoveredRegions([screen.frame], excluding: protected))
@@ -159,6 +219,13 @@ final class WallpaperDesktopInput {
             }
             panels[index].setReceivingClicks(true)
         }
+        let state = (count: panels.count, axTrusted: AXIsProcessTrusted(), icons: iconFrames.count)
+        if lastLoggedPanelState?.count != state.count
+            || lastLoggedPanelState?.axTrusted != state.axTrusted
+            || lastLoggedPanelState?.icons != state.icons {
+            lastLoggedPanelState = state
+            Log.write("WallpaperDesktopInput: panels=\(state.count) axTrusted=\(state.axTrusted) icons=\(state.icons) capture=\(capturesRevealedDesktop)")
+        }
     }
 
     static func uncoveredRegions(_ hotspots: [CGRect], excluding items: [CGRect]) -> [CGRect] {
@@ -176,18 +243,6 @@ final class WallpaperDesktopInput {
             }
         }
         return regions
-    }
-
-    private func desktopItemFrames(on screen: NSScreen, windows: [[String: Any]]) -> [CGRect] {
-        let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
-        // Finder draws its icons in one desktop window. Their individual frames
-        // are available through Accessibility when the user has granted access.
-        let now = ProcessInfo.processInfo.systemUptime
-        if now >= nextIconRead {
-            nextIconRead = now + 1
-            iconFrames = Self.finderIconFrames(mainHeight: mainHeight)
-        }
-        return Self.desktopItemWindowFrames(windows, display: screen.frame, mainHeight: mainHeight) + iconFrames
     }
 
     static func desktopItemWindowFrames(_ windows: [[String: Any]], display: CGRect, mainHeight: CGFloat) -> [CGRect] {
@@ -254,6 +309,22 @@ final class WallpaperDesktopInput {
     }
 
     private func handle(_ event: NSEvent) {
+        // Global monitors only observe presses targeted at OTHER apps (Finder desktop icons,
+        // widgets, app windows). Hide hotspot panels immediately so dragging an icon/app/file
+        // across or onto the desktop is never intercepted by our desktopIconWindow+1 panels.
+        if (event.type == .leftMouseDown || event.type == .leftMouseDragged), !gestures.isTrackingPanel {
+            suspendPanelsForExternalPress()
+        } else if event.type == .leftMouseUp {
+            let wasExternal = externalPressActive
+            externalPressActive = false
+            if wasExternal {
+                schedulePostDragRefresh()
+            }
+        }
+        guard onPointer != nil else {
+            if event.type == .leftMouseUp { refresh() }
+            return
+        }
         guard let cgEvent = event.cgEvent else { return }
         let quartz = cgEvent.location
         let point = CGPoint(x: quartz.x, y: CGDisplayBounds(CGMainDisplayID()).height - quartz.y)
@@ -269,7 +340,6 @@ final class WallpaperDesktopInput {
                 gestures.receive(.down, at: pos, count: event.clickCount, from: .monitor) { [hitTest] complete in
                     hitTest(pos, complete)
                 }
-                refresh()
             } else {
                 gestures.receive(.down, at: pos, count: event.clickCount, from: .monitor)
             }

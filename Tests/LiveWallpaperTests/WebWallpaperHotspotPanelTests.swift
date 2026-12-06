@@ -56,5 +56,19 @@ final class WebWallpaperHotspotPanelTests: XCTestCase {
         XCTAssertEqual(phases, [.down, .up, .down, .drag, .up, .down, .cancel])
         XCTAssertEqual(points[3], panel.convertPoint(toScreen: CGPoint(x: 38, y: 19)))
         XCTAssertEqual(points.first, panel.convertPoint(toScreen: local))
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        panel.setReceivingClicks(true)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+    }
+
+    func testExternalPressSuspendsPanelsUnlessTrackingPanelGesture() {
+        XCTAssertFalse(WallpaperDesktopInput.shouldSuspendPanelsForExternalPress(
+            pressedButtons: 0, trackingPanel: false, externalPress: false))
+        XCTAssertTrue(WallpaperDesktopInput.shouldSuspendPanelsForExternalPress(
+            pressedButtons: 1, trackingPanel: false, externalPress: false))
+        XCTAssertTrue(WallpaperDesktopInput.shouldSuspendPanelsForExternalPress(
+            pressedButtons: 0, trackingPanel: false, externalPress: true))
+        XCTAssertFalse(WallpaperDesktopInput.shouldSuspendPanelsForExternalPress(
+            pressedButtons: 1, trackingPanel: true, externalPress: true))
     }
 }

@@ -806,20 +806,13 @@ final class SceneRenderer: WallpaperRenderer {
         cursorRevision = revision
         let needsInput = engine?.needsDesktopInput == true
         renderLock.unlock()
-        guard let hostView, hostView.window is DesktopWindow else { return }
-        guard needsInput else {
-            desktopInput = WallpaperDesktopInput(view: hostView, isEnabled: { [weak self] in
-                guard let self else { return false }
-                let st = self.stateSnapshot()
-                return !st.stopped && !st.paused
-            })
-            return
-        }
+        guard let hostView, hostView.window is DesktopWindow, needsInput else { return }
+        // 非网页壁纸不启用“点击空白桌面阻止台前调度”的覆盖面板，仅通过全局监听转发场景互动事件。
         desktopInput = WallpaperDesktopInput(view: hostView, isEnabled: { [weak self] in
             guard let self else { return false }
             let st = self.stateSnapshot()
             return st.loaded && !st.stopped && !st.paused
-        }, hitTest: { [weak self] point, completion in
+        }, capturesRevealedDesktop: false, hitTest: { [weak self] point, completion in
             guard let self else { completion(false); return }
             let accepted = self.frameQueue.async { [weak self] in
                 guard let self else { DispatchQueue.main.async { completion(false) }; return }

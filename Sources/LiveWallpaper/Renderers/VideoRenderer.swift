@@ -507,9 +507,7 @@ final class VideoRenderer: WallpaperRenderer {
     }
 
     func start() {
-        if desktopInput == nil, let view, view.window is DesktopWindow {
-            desktopInput = WallpaperDesktopInput(view: view, isEnabled: { [weak self] in self?.paused == false })
-        }
+        // 视频壁纸属于非网页壁纸，不使用“点击空白桌面阻止台前调度”的覆盖面板。
         resume()
     }
 
