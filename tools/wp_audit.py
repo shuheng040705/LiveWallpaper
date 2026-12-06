@@ -7,14 +7,15 @@
       【✅已正确处理 / ⚠️已知未处理(差什么) / ⏭️合法跳过 / ❌疑似错误 / ❓需肉眼验证】,
       让「每张壁纸做到了什么、没做到什么」一目了然。配合引擎的 /tmp/coverage_<id>.log(逐对象渲染状态)。
 
-用法: python3 Tools/wp_audit.py <workshopId>
-      python3 Tools/wp_audit.py 3233141951
+用法: python3 tools/wp_audit.py <workshopId>
+      python3 tools/wp_audit.py 3233141951
 
 输出:逐对象参数审查表 + 汇总(成功/已知缺口/跳过/需验证)。known-gaps 来自实测积累(见底部 KNOWN_GAPS)。
 """
 import struct, json, sys, os, glob, re
+from pathlib import Path
 
-LOWER_TOOLS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tools"))
+LOWER_TOOLS = str(Path(__file__).resolve().parent)
 if LOWER_TOOLS not in sys.path:
     sys.path.insert(0, LOWER_TOOLS)
 try:
@@ -23,8 +24,8 @@ except Exception:
     effect_coverage = None
 
 WORKSHOP_ROOTS = [
-    "/Users/a55555/Library/Application Support/CrossOver/Bottles/Steam/drive_c/Program Files (x86)/Steam/steamapps/workshop/content/431960",
-    "/Users/a55555/Library/Application Support/Steam/steamapps/workshop/content/431960",
+    os.path.expanduser("~/Library/Application Support/CrossOver/Bottles/Steam/drive_c/Program Files (x86)/Steam/steamapps/workshop/content/431960"),
+    os.path.expanduser("~/Library/Application Support/Steam/steamapps/workshop/content/431960"),
 ]
 
 def find_pkg(wid):
@@ -329,7 +330,7 @@ KNOWN_GAPS = """
 
 def main():
     if len(sys.argv) < 2:
-        print("用法: python3 Tools/wp_audit.py <workshopId>"); return
+        print("用法: python3 tools/wp_audit.py <workshopId>"); return
     wid = sys.argv[1]
     pkg, folder = find_pkg(wid)
     if not pkg:

@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let library = WallpaperLibrary()
     private let desktop = DesktopController()
-    private lazy var power = PowerManager(desktop: desktop)
+    private var power: PowerManager?
     private lazy var rotation = RotationManager(
         library: library,
         currentID: { [weak self] in self?.desktop.current?.id },
@@ -72,10 +72,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         WorkshopDownloader.shared.prewarm()   // 启动立即连接，与桌面/壁纸库加载并行，不等首次下载
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+            .receive(on: DispatchQueue.main)
             .sink { _ in WorkshopDownloader.shared.prewarm() }
             .store(in: &cancellables)
         desktop.start()
-        power.start()
+        let pm = PowerManager(desktop: desktop)
+        pm.start()
+        power = pm
         observePresetInstallation()
         NowPlayingProvider.shared.start()   // 系统正在播放的音乐(喂 Now Playing widget 歌名/艺术家)
         library.scan { [weak self] in
@@ -87,6 +90,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        desktop.clear()
+        folderWatcher?.stop()
+        power?.stop()
+        VideoPlaybackResolver.cancelActiveProcesses()
         WorkshopDownloader.shared.shutdown()
     }
 
@@ -136,7 +143,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Steam 网页已经取消订阅 → 只做本地卸载。此通知的前置条件是 Steam 操作已经成功，
     /// 所以不能再走一次网页退订，也不能误报成“无论成功都删”。
     @objc private func onUnsubscribeWallpaper(_ note: Notification) {
-        guard let id = note.userInfo?["id"] as? String else { return }
+        guard let id = note.userInfo?["id"] as? String,
+              WallpaperUninstallPolicy.isSteamWorkshopID(id) else { return }
         guard !uninstallingIDs.contains(id) else { return }
         uninstallingIDs.insert(id)
         if let item = library.item(id: id) {
@@ -165,14 +173,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for job in jobs {
             guard case .cancelled = job.state, !cancelAlertShowing.contains(job.id) else { continue }
             cancelAlertShowing.insert(job.id)
-            let alert = NSAlert()
-            alert.messageText = "已取消下载「\(job.title)」"
-            alert.informativeText = "SteamCMD 未完成的下载通常没有可保留的部分文件;若已接近完成会尝试入库。是否保留已下载的内容?"
-            alert.addButton(withTitle: "删除")            // 第一个=默认(回车)
-            alert.addButton(withTitle: "保留已下内容")
-            NSApp.activate(ignoringOtherApps: true)
-            let keep = alert.runModal() == .alertSecondButtonReturn
-            WorkshopDownloader.shared.resolveCancelled(id: job.id, keep: keep)
+            let jobID = job.id
+            let jobTitle = job.title
+            // 异步弹出模态框，避免在 Combine sink 内同步运行嵌套 runloop。
+            DispatchQueue.main.async { [weak self] in
+                guard self != nil else { return }
+                let alert = NSAlert()
+                alert.messageText = "已取消下载「\(jobTitle)」"
+                alert.informativeText = "SteamCMD 未完成的下载通常没有可保留的部分文件;若已接近完成会尝试入库。是否保留已下载的内容?"
+                alert.addButton(withTitle: "删除")            // 第一个=默认(回车)
+                alert.addButton(withTitle: "保留已下内容")
+                NSApp.activate(ignoringOtherApps: true)
+                let keep = alert.runModal() == .alertSecondButtonReturn
+                WorkshopDownloader.shared.resolveCancelled(id: jobID, keep: keep)
+            }
         }
     }
 
@@ -209,7 +223,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.updateStatusItemAppearance()
             },
             onLoginChanged: { LoginItem.setEnabled($0) },
-            onPowerChanged: { [weak self] on in self?.power.isEnabled = on },
+            onPowerChanged: { [weak self] on in
+                if let power = self?.power {
+                    power.isEnabled = on
+                } else {
+                    PreferencesStore.shared.occlusionPauseEnabled = on
+                }
+            },
             onAssetsPathChanged: { [weak self] in self?.desktop.reloadCurrent() },
             onLibraryRootChanged: { [weak self] in
                 self?.pendingPreset = nil
@@ -288,7 +308,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             case .authenticationRequired:
                 Log.write("uninstall: \(item.id) needs Steam web authorization; opening official login")
-                SteamWebSession.shared.clearAuthenticationCookies {
+                SteamWebSession.shared.clearAuthenticationCookies { [weak self] in
+                    guard self != nil else { return }
                     SteamWebLoginWindowController.shared.authorize(workshopID: item.id) { [weak self] authorized in
                         guard let self else { return }
                         if authorized {
@@ -469,9 +490,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func statusItemClicked() {
-        if let event = NSApp.currentEvent, event.type == .rightMouseUp,
+        if let event = NSApp.currentEvent,
+           event.type == .rightMouseUp || (event.type == .leftMouseUp && event.modifierFlags.contains(.control)),
            let button = statusItem.button {
-            // 与 WE 一样：左键进入库，右键提供运行时快捷控制和程序入口。
+            // 与 WE 一样：左键进入库，右键（或 Ctrl+左键）提供运行时快捷控制和程序入口。
             let menu = makeStatusMenu()
             // 直接用当前右键事件弹上下文菜单。旧实现“临时绑定 statusItem.menu → performClick
             // → 立刻解绑”在部分 macOS 版本会一闪即关；上下文菜单会自行完成事件跟踪，
@@ -657,6 +679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func observePresetInstallation() {
         // Steam can finish writing an existing directory without changing the root watched by FolderWatcher.
         WorkshopDownloader.shared.$jobs
+            .receive(on: DispatchQueue.main)
             .map { [weak self] jobs -> String? in
                 guard let dependency = self?.pendingPreset?.dependencyID,
                       jobs.contains(where: { $0.id == dependency && $0.state == .done })
@@ -668,6 +691,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] _ in self?.library.scan() }
             .store(in: &cancellables)
         library.$items
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] items in
                 guard let self, let resolved = self.pendingPreset?.resolvedItem(in: items) else { return }
                 let keepPaused = self.desktop.currentID == resolved.id && self.desktop.isPaused

@@ -28,6 +28,24 @@ enum VideoPlaybackResolver {
     private static let worker = DispatchQueue(label: "livewallpaper.video.compat", qos: .userInitiated)
     private static let lock = NSLock()
     private static var waiters: [String: [(Result<Resolved, Error>) -> Void]] = [:]
+    private static var activeProcesses: [ObjectIdentifier: Process] = [:]
+    private static var activeTempFiles: [ObjectIdentifier: URL] = [:]
+
+    /// 应用退出时终止仍在运行的 FFmpeg 后台转码进程，并清理未完成的临时文件。
+    static func cancelActiveProcesses() {
+        lock.lock()
+        let procs = Array(activeProcesses.values)
+        let temps = Array(activeTempFiles.values)
+        activeProcesses.removeAll()
+        activeTempFiles.removeAll()
+        lock.unlock()
+        for proc in procs where proc.isRunning {
+            proc.terminate()
+        }
+        for url in temps {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
 
     /// 多屏会为同一壁纸各建一个 VideoRenderer；按源文件 key 合并请求，避免同时转码 N 份。
     static func resolve(_ source: URL, itemID: String,
@@ -110,7 +128,7 @@ enum VideoPlaybackResolver {
             "-movflags", "+faststart",
             tmp.path
         ]
-        let run = runProcess(ffmpeg, arguments: args)
+        let run = runProcess(ffmpeg, arguments: args, tempFile: tmp)
         guard run.status == 0, fm.fileExists(atPath: tmp.path), isPlayable(tmp) else {
             let detail = run.message.isEmpty ? "FFmpeg 退出码 \(run.status)" : run.message
             return .failure(ResolveError.transcodeFailed(detail))
@@ -150,21 +168,35 @@ enum VideoPlaybackResolver {
             .map(URL.init(fileURLWithPath:))
     }
 
-    private static func runProcess(_ executable: URL, arguments: [String]) -> (status: Int32, message: String) {
+    private static func runProcess(_ executable: URL, arguments: [String], tempFile: URL? = nil) -> (status: Int32, message: String) {
         let task = Process()
         let pipe = Pipe()
         task.executableURL = executable
         task.arguments = arguments
         task.standardOutput = FileHandle.nullDevice
         task.standardError = pipe
+        let procID = ObjectIdentifier(task)
         do {
+            lock.lock()
+            activeProcesses[procID] = task
+            if let tempFile { activeTempFiles[procID] = tempFile }
+            lock.unlock()
+            defer {
+                lock.lock()
+                activeProcesses.removeValue(forKey: procID)
+                activeTempFiles.removeValue(forKey: procID)
+                lock.unlock()
+            }
             try task.run()
-            task.waitUntilExit()
+            // 先读完 stderr 管道再 waitUntilExit，避免 >64KB 错误输出填满管道缓冲区导致子进程死锁。
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            try? pipe.fileHandleForReading.close()
+            task.waitUntilExit()
             let message = String(data: data, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return (task.terminationStatus, String(message.prefix(800)))
         } catch {
+            try? pipe.fileHandleForReading.close()
             return (-1, error.localizedDescription)
         }
     }
@@ -317,6 +349,32 @@ final class VideoRenderer: WallpaperRenderer {
     private var statusObs: NSKeyValueObservation?
     private var itemID: String = ""
     private var loadGeneration = 0
+    private var stopped = false
+
+    deinit {
+        guard !stopped else { return }
+        statusObs = nil
+        presObs = nil
+        itemObs = nil
+        looper?.disableLooping()
+        looper = nil
+        player?.pause()
+        player?.removeAllItems()
+        player = nil
+        let v = view
+        let input = desktopInput
+        if Thread.isMainThread {
+            input?.stop()
+            v?.playerLayer.player = nil
+            v?.removeFromSuperview()
+        } else {
+            DispatchQueue.main.async {
+                input?.stop()
+                v?.playerLayer.player = nil
+                v?.removeFromSuperview()
+            }
+        }
+    }
 
     func attach(to host: NSView) {
         let v = VideoPlayerView(frame: host.bounds)
@@ -351,7 +409,7 @@ final class VideoRenderer: WallpaperRenderer {
             return
         }
         VideoPlaybackResolver.resolve(source, itemID: item.id) { [weak self] result in
-            guard let self, self.loadGeneration == generation else { return }
+            guard let self, !self.stopped, self.loadGeneration == generation else { return }
             switch result {
             case .success(let resolved):
                 self.configurePlayer(url: resolved.url, sourceName: source.lastPathComponent)
@@ -367,6 +425,15 @@ final class VideoRenderer: WallpaperRenderer {
     }
 
     private func configurePlayer(url: URL, sourceName: String) {
+        statusObs = nil
+        presObs = nil
+        itemObs = nil
+        looper?.disableLooping()
+        looper = nil
+        player?.pause()
+        player?.removeAllItems()
+        player = nil
+
         let exists = FileManager.default.fileExists(atPath: url.path)
         Log.write("VideoRenderer.load url=\(sourceName) playback=\(url.lastPathComponent) exists=\(exists)")
         let playerItem = AVPlayerItem(url: url)
@@ -380,24 +447,37 @@ final class VideoRenderer: WallpaperRenderer {
         view?.playerLayer.player = queue
         player = queue
         // 观察实际播放 item 的 presentationSize,拿到视频长宽比 → 自适应缩放(looper 播的是 templateItem 的副本,
-        // 故观察 queue.currentItem 而非 templateItem)。
+        // 故观察 queue.currentItem 而非 templateItem)。全部观察器挂载/替换统一回主队列并检查 stopped，
+        // 避免 AVFoundation 后台 KVO 回调与主线程 stop() 竞态。
+        let generation = loadGeneration
         itemObs = queue.observe(\.currentItem, options: [.initial, .new]) { [weak self] q, _ in
-            guard let it = q.currentItem else { return }
-            self?.statusObs = it.observe(\.status, options: [.initial, .new]) { [weak self] cur, _ in
-                guard cur.status == .readyToPlay else {
-                    if cur.status == .failed {
-                        Log.write("VideoRenderer item failed: \(String(describing: cur.error))")
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.stopped, self.loadGeneration == generation, self.player === q else { return }
+                self.statusObs = nil
+                self.presObs = nil
+                guard let it = q.currentItem else { return }
+                self.statusObs = it.observe(\.status, options: [.initial, .new]) { [weak self] cur, _ in
+                    let status = cur.status
+                    let err = cur.error
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, !self.stopped, self.loadGeneration == generation else { return }
+                        guard status == .readyToPlay else {
+                            if status == .failed {
+                                Log.write("VideoRenderer item failed: \(String(describing: err))")
+                            }
+                            return
+                        }
+                        self.view?.hidePreview()
                     }
-                    return
                 }
-                DispatchQueue.main.async { self?.view?.hidePreview() }
-            }
-            self?.presObs = it.observe(\.presentationSize, options: [.initial, .new]) { [weak self] cur, _ in
-                let s = cur.presentationSize
-                guard s.width > 0, s.height > 0 else { return }
-                DispatchQueue.main.async {
-                    self?.view?.videoAspect = s.width / s.height
-                    self?.view?.applyScale()
+                self.presObs = it.observe(\.presentationSize, options: [.initial, .new]) { [weak self] cur, _ in
+                    let s = cur.presentationSize
+                    guard s.width > 0, s.height > 0 else { return }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, !self.stopped, self.loadGeneration == generation else { return }
+                        self.view?.videoAspect = s.width / s.height
+                        self.view?.applyScale()
+                    }
                 }
             }
         }
@@ -434,17 +514,20 @@ final class VideoRenderer: WallpaperRenderer {
     }
 
     func stop() {
+        stopped = true
         desktopInput?.stop()
         desktopInput = nil
         loadGeneration &+= 1
         statusObs = nil
         presObs = nil
         itemObs = nil
+        looper?.disableLooping()
         player?.pause()
+        player?.removeAllItems()
         view?.playerLayer.player = nil
         view?.removeFromSuperview()
-        player = nil
         looper = nil
+        player = nil
         view = nil
     }
 

@@ -4,7 +4,6 @@ import Foundation
 /// 借此自动触发壁纸库重新扫描。基于 DispatchSource 文件描述符监视(轻量、无轮询)。
 final class FolderWatcher {
     private var source: DispatchSourceFileSystemObject?
-    private var fd: Int32 = -1
     private let url: URL
     private let onChange: () -> Void
     private var debounce: DispatchWorkItem?
@@ -16,14 +15,13 @@ final class FolderWatcher {
 
     func start() {
         stop()
-        fd = open(url.path, O_EVTONLY)
-        guard fd >= 0 else { Log.write("FolderWatcher: open failed \(url.path)"); return }
+        let rawFD = open(url.path, O_EVTONLY)
+        guard rawFD >= 0 else { Log.write("FolderWatcher: open failed \(url.path)"); return }
         let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
+            fileDescriptor: rawFD, eventMask: [.write, .rename, .delete], queue: .main)
         src.setEventHandler { [weak self] in self?.fire() }
-        src.setCancelHandler { [weak self] in
-            if let fd = self?.fd, fd >= 0 { close(fd) }
-            self?.fd = -1
+        src.setCancelHandler {
+            close(rawFD)
         }
         src.resume()
         source = src
@@ -42,6 +40,8 @@ final class FolderWatcher {
     }
 
     func stop() {
+        debounce?.cancel()
+        debounce = nil
         source?.cancel()
         source = nil
     }

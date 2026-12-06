@@ -33,12 +33,77 @@ enum SteamWebCredentialVault {
             // 调用方要求保存空集合时，必须同时清除旧认证快照，不能让已被服务端拒绝的 token 留下来复活。
             return clear(interactive: interactive)
         }
-        var identity: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        configureAccess(&identity, interactive: interactive)
+        let dpStatus = upsert(data: data, useDataProtection: true, interactive: interactive)
+        if dpStatus == errSecSuccess {
+            if interactive {
+                // 迁移成功后清理旧文件钥匙串中的历史副本，避免双写分叉。
+                _ = deleteItem(useDataProtection: false, interactive: true)
+            }
+            return true
+        }
+        if interactive && dpStatus == errSecMissingEntitlement {
+            let legacyStatus = upsert(data: data, useDataProtection: false, interactive: true)
+            if legacyStatus != errSecSuccess {
+                Log.write("SteamWebCredentialVault: Keychain save failed (\(legacyStatus))")
+            }
+            return legacyStatus == errSecSuccess
+        }
+        let mode = interactive ? "save" : "background save"
+        Log.write("SteamWebCredentialVault: Keychain \(mode) failed (\(dpStatus))")
+        return false
+    }
+
+    static func loadCookies(interactive: Bool) -> [HTTPCookie]? {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        var query = baseQuery(useDataProtection: true, interactive: interactive)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let dpStatus = SecItemCopyMatching(query as CFDictionary, &result)
+        if dpStatus == errSecSuccess {
+            guard let data = result as? Data else { return nil }
+            return decodeSnapshot(data)
+        }
+        if !interactive {
+            if dpStatus == errSecItemNotFound { return [] }
+            Log.write("SteamWebCredentialVault: Keychain background load failed (\(dpStatus))")
+            return nil
+        }
+        if dpStatus == errSecItemNotFound || dpStatus == errSecMissingEntitlement {
+            var legacyQuery = baseQuery(useDataProtection: false, interactive: true)
+            legacyQuery[kSecReturnData as String] = true
+            legacyQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+            var legacyResult: CFTypeRef?
+            let legacyStatus = SecItemCopyMatching(legacyQuery as CFDictionary, &legacyResult)
+            if legacyStatus == errSecItemNotFound { return [] }
+            if legacyStatus == errSecSuccess, let data = legacyResult as? Data {
+                return decodeSnapshot(data)
+            }
+            Log.write("SteamWebCredentialVault: Keychain load failed (\(legacyStatus))")
+            return nil
+        }
+        Log.write("SteamWebCredentialVault: Keychain load failed (\(dpStatus))")
+        return nil
+    }
+
+    private static func clear(interactive: Bool) -> Bool {
+        let dpStatus = deleteItem(useDataProtection: true, interactive: interactive)
+        let dpOK = dpStatus == errSecSuccess || dpStatus == errSecItemNotFound || dpStatus == errSecMissingEntitlement
+        if !dpOK {
+            let mode = interactive ? "delete" : "background delete"
+            Log.write("SteamWebCredentialVault: Keychain \(mode) failed (\(dpStatus))")
+        }
+        guard interactive else { return dpOK }
+        let legacyStatus = deleteItem(useDataProtection: false, interactive: true)
+        let legacyOK = legacyStatus == errSecSuccess || legacyStatus == errSecItemNotFound
+        if !legacyOK {
+            Log.write("SteamWebCredentialVault: Keychain legacy delete failed (\(legacyStatus))")
+        }
+        return dpOK && legacyOK
+    }
+
+    private static func upsert(data: Data, useDataProtection: Bool, interactive: Bool) -> OSStatus {
+        let identity = baseQuery(useDataProtection: useDataProtection, interactive: interactive)
         let attributes: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
@@ -47,58 +112,34 @@ enum SteamWebCredentialVault {
         if status == errSecItemNotFound {
             var item = identity
             for (key, value) in attributes { item[key] = value }
-            let addStatus = SecItemAdd(item as CFDictionary, nil)
-            if interactive && addStatus != errSecSuccess {
-                Log.write("SteamWebCredentialVault: Keychain save failed (\(addStatus))")
-            }
-            return addStatus == errSecSuccess
-        } else if interactive && status != errSecSuccess {
-            Log.write("SteamWebCredentialVault: Keychain update failed (\(status))")
+            return SecItemAdd(item as CFDictionary, nil)
         }
-        return status == errSecSuccess
+        return status
     }
 
-    static func loadCookies(interactive: Bool) -> [HTTPCookie]? {
-        dispatchPrecondition(condition: .notOnQueue(.main))
-        var query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        configureAccess(&query, interactive: interactive)
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return [] }
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        return decodeSnapshot(data)
+    private static func deleteItem(useDataProtection: Bool, interactive: Bool) -> OSStatus {
+        let query = baseQuery(useDataProtection: useDataProtection, interactive: interactive)
+        return SecItemDelete(query as CFDictionary)
     }
 
-    private static func clear(interactive: Bool) -> Bool {
+    private static func baseQuery(useDataProtection: Bool, interactive: Bool) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        configureAccess(&query, interactive: interactive)
-        let status = SecItemDelete(query as CFDictionary)
-        if status != errSecSuccess, status != errSecItemNotFound {
-            Log.write("SteamWebCredentialVault: Keychain delete failed (\(status))")
-            return false
+        if useDataProtection {
+            query[kSecUseDataProtectionKeychain as String] = true
         }
-        return true
-    }
-
-    private static func configureAccess(_ query: inout [String: Any], interactive: Bool) {
-        guard !interactive else { return }
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        // The legacy file-based keychain has a process-wide ACL prompt policy.
-        // Keep automatic access in the data protection keychain, where this
-        // no-interaction policy is scoped to the individual request.
-        query[kSecUseDataProtectionKeychain as String] = true
-        query[kSecUseAuthenticationContext as String] = context
+        if !interactive {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            // The legacy file-based keychain has a process-wide ACL prompt policy.
+            // Automatic access stays strictly in the data protection keychain with
+            // per-request no-interaction policy so background reads never pop OS ACL prompts.
+            query[kSecUseAuthenticationContext as String] = context
+        }
+        return query
     }
 
     /// 纯函数入口供测试。仅保存 Steam Community 的最小认证 Cookie 集，不保存表单、密码或其它站点数据。

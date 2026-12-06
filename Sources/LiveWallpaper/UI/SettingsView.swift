@@ -30,10 +30,21 @@ struct SettingsForm: View {
         .sheet(isPresented: $showSteamLogin) {
             SteamLoginSheet(onDone: { steamAccount = PreferencesStore.shared.steamAccount })
         }
+        .onAppear {
+            refreshFilesystemStatus()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshFilesystemStatus()
+        }
         .task {
             await steamWebSession.resumeRememberedSession()
             subscribedSummary = await SteamSubscriptions.summaryLine()
         }
+    }
+
+    private func refreshFilesystemStatus() {
+        steamCMDAvailable = WorkshopDownloader.shared.isSteamCMDAvailable
+        libraryPathOK = FileManager.default.fileExists(atPath: libraryPath)
     }
 
     // MARK: - 通用行辅助(标题 + 可选副标题 + 右侧控件)
@@ -66,6 +77,7 @@ struct SettingsForm: View {
     // MARK: - 当前壁纸预览
 
     @State private var thumb: NSImage?
+    @State private var thumbRequestedID: String?
 
     private var nowPlayingSection: some View {
         Section {
@@ -99,8 +111,13 @@ struct SettingsForm: View {
 
     private func loadThumb() {
         thumb = nil
-        guard let url = currentItem?.previewURL else { return }
-        ThumbnailCache.shared.thumbnail(for: url) { img in self.thumb = img }
+        let requestedID = currentItem?.id
+        thumbRequestedID = requestedID
+        guard let requestedID, let url = currentItem?.previewURL else { return }
+        ThumbnailCache.shared.thumbnail(for: url) { img in
+            guard self.thumbRequestedID == requestedID, self.currentItem?.id == requestedID else { return }
+            self.thumb = img
+        }
     }
 
     // MARK: - 播放控制
@@ -370,13 +387,15 @@ struct SettingsForm: View {
 
     // MARK: - 创意工坊下载
 
+    @State private var steamCMDAvailable = WorkshopDownloader.shared.isSteamCMDAvailable
+
     private var workshopSection: some View {
         Section("创意工坊下载") {
             row("SteamCMD",
-                WorkshopDownloader.shared.isSteamCMDAvailable ? "已安装,可直接下载工坊壁纸"
-                                                              : "未安装(终端:brew install --cask steamcmd)") {
-                Image(systemName: WorkshopDownloader.shared.isSteamCMDAvailable ? "checkmark.circle.fill" : "xmark.circle.fill")
-                    .foregroundStyle(WorkshopDownloader.shared.isSteamCMDAvailable ? .green : .orange)
+                steamCMDAvailable ? "已安装,可直接下载工坊壁纸"
+                                  : "未安装(终端:brew install --cask steamcmd)") {
+                Image(systemName: steamCMDAvailable ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .foregroundStyle(steamCMDAvailable ? .green : .orange)
             }
             row("SteamCMD 下载账号",
                 steamDownloadStatus) {
@@ -424,15 +443,17 @@ struct SettingsForm: View {
     // MARK: - 资源目录
 
     @State private var libraryPath = PreferencesStore.shared.libraryRoot.path
+    @State private var libraryPathOK = FileManager.default.fileExists(atPath: PreferencesStore.shared.libraryRoot.path)
     @State private var assetsPath = PreferencesStore.shared.weAssetsPath ?? (BuiltinAssets.shared.root?.path ?? "")
     @State private var assetsOK = BuiltinAssets.shared.isAvailable
 
     private var foldersSection: some View {
         Section("资源目录") {
             folderBlock("壁纸库目录", "从这里扫描你导入的壁纸",
-                        path: libraryPath, ok: FileManager.default.fileExists(atPath: libraryPath)) {
+                        path: libraryPath, ok: libraryPathOK) {
                 if let p = chooseFolder() {
                     libraryPath = p
+                    libraryPathOK = FileManager.default.fileExists(atPath: p)
                     PreferencesStore.shared.libraryRoot = URL(fileURLWithPath: p)
                     actions.onLibraryRootChanged()
                 }

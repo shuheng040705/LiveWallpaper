@@ -14,18 +14,28 @@ final class RenderedPreviewCache {
 
     private init() {
         // 内存中只缓存最近浏览到的若干张渲染预览(每张 ≤1600px 长边、可达数 MB);
-        // 加 count 上限,避免整库逐张浏览后内存里堆几百张大 NSImage(磁盘 PNG 仍在,逐出后从磁盘秒读回)。
+        // 加 count 与字节成本上限,避免整库逐张浏览后内存里堆几百张大 NSImage(磁盘 PNG 仍在,逐出后从磁盘异步读回)。
         mem.countLimit = 60
+        mem.totalCostLimit = 128 * 1024 * 1024
     }
     // 串行**后台**队列:一次只渲一张,避免多张场景同时占 GPU 影响正在播放的桌面壁纸。
     // QoS=.background(原 .utility):库预览是「锦上添花」的回退图(仅近全黑首帧的场景才走),
     // 不应与正在播放的桌面壁纸抢 GPU/CPU;调度优先级压到最低,渲染线程让位给壁纸。
     private let queue = DispatchQueue(label: "rendered-preview", qos: .background)
-    private var inFlight = Set<String>()
+    private var inFlightCompletions: [String: [(NSImage?) -> Void]] = [:]
     // 已请求但尚未开始渲染的 item:卡片滚出视口(onDisappear)/窗口隐藏时移除 → 跳过其渲染。
     // 这样滚动浏览时只渲「当前真正可见且需要回退渲染图」的少量卡片,不把整库排满队列。
     private var requested = Set<String>()
     private let lock = NSLock()
+
+    private static func imageCost(_ image: NSImage) -> Int {
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return max(1, rep.pixelsWide * rep.pixelsHigh * 4)
+        }
+        let w = max(1, Int(image.size.width))
+        let h = max(1, Int(image.size.height))
+        return max(1, w * h * 4)
+    }
 
     /// 库窗口是否可见。窗口关闭/隐藏时由 LibraryWindowController 置 false:
     /// → 新的预览渲染请求一律拒绝(回退 gif),队列里尚未开始的也会因 requested 被清而跳过。
@@ -60,22 +70,24 @@ final class RenderedPreviewCache {
         _ = cacheDir   // 重新创建空目录
     }
 
-    /// 异步取壁纸实际画面高清图。命中内存/磁盘即时返回;否则后台渲染后回主线程回调。
+    /// 异步取壁纸实际画面高清图。命中内存即时返回;磁盘读取与离屏渲染均在后台队列执行,
+    /// 同 ID 并发请求自动合并回调,完成后统一回主线程通知所有调用方。
     /// 关闭(WP_NO_RENDERED_HERO)或不支持(web)→ 回调 nil(调用方回退 gif)。
     func image(for item: WallpaperItem, completion: @escaping (NSImage?) -> Void) {
         if WPEnv.vars["WP_NO_RENDERED_HERO"] != nil { completion(nil); return }
         let key = item.id as NSString
-        // 命中内存/磁盘缓存:即时返回(不受窗口可见性限制,缓存读极廉价)。
+        // 快路径仅读内存缓存,不在主线程做同步磁盘 PNG 解码。
         if let c = mem.object(forKey: key) { completion(c); return }
-        let file = cacheDir.appendingPathComponent("\(item.id).png")
-        if let img = NSImage(contentsOf: file) { mem.setObject(img, forKey: key); completion(img); return }
 
         lock.lock()
-        // 库窗口不可见 → 不启动任何离屏渲染(后台壁纸进程平时不渲库预览,省 CPU/GPU)。
-        guard windowVisible else { lock.unlock(); completion(nil); return }
-        if inFlight.contains(item.id) { lock.unlock(); completion(nil); return }
-        inFlight.insert(item.id)
-        requested.insert(item.id)
+        if inFlightCompletions[item.id] != nil {
+            inFlightCompletions[item.id]?.append(completion)
+            if windowVisible { requested.insert(item.id) }
+            lock.unlock()
+            return
+        }
+        inFlightCompletions[item.id] = [completion]
+        if windowVisible { requested.insert(item.id) }
         lock.unlock()
 
         queue.async {
@@ -84,18 +96,37 @@ final class RenderedPreviewCache {
             //   忙碌的串行后台队列上,连续浏览时线程一直不空闲、不回 dispatch 事件循环 → 默认 pool 迟迟不 drain,
             //   这些大对象在突发浏览中持续堆积(实测 374MB→1.38GB 的诱因之一)。显式 pool 让每张预览渲完即回收。
             autoreleasepool {
-            // 真正开始渲染前再自检一次:期间窗口可能已关闭、或卡片已滚出视口被 cancel。
-            // 串行队列前面排着的渲染可能已耗时,此处跳过避免做无用功(浏览滚动时尤其有效)。
-            self.lock.lock()
-            let stillWanted = self.windowVisible && self.requested.contains(item.id)
-            self.requested.remove(item.id)
-            if !stillWanted { self.inFlight.remove(item.id); self.lock.unlock(); DispatchQueue.main.async { completion(nil) }; return }
-            self.lock.unlock()
+                let file = self.cacheDir.appendingPathComponent("\(item.id).png")
+                // 磁盘缓存命中:后台解码 PNG 并写入内存缓存(不受窗口可见性限制,开销远低于重渲)。
+                if let diskImg = NSImage(contentsOf: file) {
+                    self.mem.setObject(diskImg, forKey: key, cost: Self.imageCost(diskImg))
+                    self.lock.lock()
+                    self.requested.remove(item.id)
+                    let callbacks = self.inFlightCompletions.removeValue(forKey: item.id) ?? []
+                    self.lock.unlock()
+                    DispatchQueue.main.async { callbacks.forEach { $0(diskImg) } }
+                    return
+                }
 
-            let img = Self.render(item: item, to: file)
-            if let img { self.mem.setObject(img, forKey: key) }
-            self.lock.lock(); self.inFlight.remove(item.id); self.lock.unlock()
-            DispatchQueue.main.async { completion(img) }
+                // 真正开始渲染前再自检一次:期间窗口可能已关闭、或卡片已滚出视口被 cancel。
+                // 串行队列前面排着的渲染可能已耗时,此处跳过避免做无用功(浏览滚动时尤其有效)。
+                self.lock.lock()
+                let stillWanted = self.windowVisible && self.requested.contains(item.id)
+                self.requested.remove(item.id)
+                if !stillWanted {
+                    let callbacks = self.inFlightCompletions.removeValue(forKey: item.id) ?? []
+                    self.lock.unlock()
+                    DispatchQueue.main.async { callbacks.forEach { $0(nil) } }
+                    return
+                }
+                self.lock.unlock()
+
+                let img = Self.render(item: item, to: file)
+                if let img { self.mem.setObject(img, forKey: key, cost: Self.imageCost(img)) }
+                self.lock.lock()
+                let callbacks = self.inFlightCompletions.removeValue(forKey: item.id) ?? []
+                self.lock.unlock()
+                DispatchQueue.main.async { callbacks.forEach { $0(img) } }
             }
         }
     }

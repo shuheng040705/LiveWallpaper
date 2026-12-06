@@ -14,6 +14,7 @@ struct SteamLoginSheet: View {
     @State private var guardCode = ""
     @State private var phase: Phase = .credentials
     @State private var busy = false
+    @State private var statusText = ""
     @State private var message = ""
 
     enum Phase { case credentials, guardCode, success }
@@ -57,12 +58,25 @@ struct SteamLoginSheet: View {
                     }
                 }
 
-                if !message.isEmpty {
+                if busy && !statusText.isEmpty {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small).scaleEffect(0.75)
+                        Text(statusText).font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                } else if !message.isEmpty {
                     Text(message).font(.system(size: 11))
                         .foregroundStyle(message.contains("成功") ? .green : .orange)
                 }
 
                 HStack {
+                    if busy || phase == .guardCode {
+                        Button("取消") {
+                            WorkshopDownloader.shared.cancelInteractiveLogin()
+                            busy = false
+                            statusText = ""
+                            if phase == .guardCode { phase = .credentials }
+                        }
+                    }
                     Spacer()
                     if phase == .success {
                         Button("完成") { onDone(); dismiss() }.keyboardShortcut(.defaultAction)
@@ -71,13 +85,17 @@ struct SteamLoginSheet: View {
                             .keyboardShortcut(.defaultAction)
                             .disabled(busy || (phase == .credentials ? (account.isEmpty || password.isEmpty) : guardCode.isEmpty))
                     }
-                    if busy { ProgressView().controlSize(.small).scaleEffect(0.8).padding(.leading, 6) }
                 }
             }
             .padding(16)
         }
         .frame(width: 380)
         .background(VisualEffectView(material: .windowBackground).ignoresSafeArea())
+        .onDisappear {
+            if phase != .success {
+                WorkshopDownloader.shared.cancelInteractiveLogin()
+            }
+        }
     }
 
     private func labeled<C: View>(_ title: String, _ icon: String, @ViewBuilder _ content: () -> C) -> some View {
@@ -88,10 +106,14 @@ struct SteamLoginSheet: View {
     }
 
     private func submit() {
-        busy = true; message = ""
+        busy = true; message = ""; statusText = "正在准备登录…"
         let code: String? = phase == .guardCode ? guardCode : nil
-        WorkshopDownloader.shared.login(account: account, password: password, guardCode: code) { success, needGuard, msg in
+        WorkshopDownloader.shared.login(account: account, password: password, guardCode: code,
+                                        onStatus: { status in
+            statusText = status
+        }) { success, needGuard, msg in
             busy = false
+            statusText = ""
             message = msg
             if success { phase = .success }
             else if needGuard { phase = .guardCode }

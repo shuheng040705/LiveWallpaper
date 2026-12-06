@@ -143,10 +143,36 @@ final class WorkshopDownloader: ObservableObject {
     private var cancelledSet: Set<String> = []        // 已请求取消的 id
     private var discardingIDs: Set<String> = []
     private var stopping = false
+    private var authenticating = false
     private var isStopping: Bool {
         lock.lock(); defer { lock.unlock() }
         return stopping
     }
+    private var isAuthenticating: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return authenticating
+    }
+
+    /// 交互式登录会话：两步（密码 → Steam Guard / 手机确认）复用同一个活着的 steamcmd 进程，
+    /// 避免输验证码时重新经历 40+ 秒冷启动，并支持流式早停与实时状态反馈。
+    private final class InteractiveLoginSession {
+        let account: String
+        let process: Process
+        let input: Pipe
+        let outputHandle: FileHandle
+        let condition = NSCondition()
+        var output = Data()
+        var terminated = false
+        var cancelled = false
+        var scanCursor = 0
+        init(account: String, process: Process, input: Pipe, outputHandle: FileHandle) {
+            self.account = account
+            self.process = process
+            self.input = input
+            self.outputHandle = outputHandle
+        }
+    }
+    private var activeLoginSession: InteractiveLoginSession? // lock 保护
     private struct ClientRoute {
         let context: CrossOverSteamClient.Context
         let processIdentifier: pid_t
@@ -189,7 +215,7 @@ final class WorkshopDownloader: ObservableObject {
         init(slot: Int) { self.slot = slot }
     }
     private var sessions: [String: Session] = [:] // active item -> session，lock 保护
-    private var sessionPool: [Int: Session] = [:] // main 创建，shutdown/login 在 barrier 后访问
+    private var sessionPool: [Int: Session] = [:] // lock 保护
     private var activeRoots: [String: URL] = [:] // lock 保护
     private func retainedRoot(_ id: String) -> URL { stagingRoot.appendingPathComponent("Items/" + id) }
     private func slotContentRoot(_ slot: Int) -> URL { workerRoot(slot).appendingPathComponent("Content") }
@@ -299,15 +325,15 @@ final class WorkshopDownloader: ObservableObject {
     /// (**没有 exec**)把真正的 steamcmd 当孙进程跑 → SIGTERM 只到脚本,真正在下载的进程既不退出也不
     /// 放开管道写端。这里先 SIGTERM 给进程组(子进程默认与我们同组时 kill(-pid) 会误伤自己,故只在
     /// 确认它自成一组时才用),再对直接子进程升级 SIGKILL 兜底。
-    private static func killProcessTree(_ p: Process) {
+    private static func killProcessTree(_ p: Process, graceTimeout: TimeInterval = 3) {
         guard p.isRunning else { return }
         let pid = p.processIdentifier
         guard pid > 0 else { return }
         // 若子进程自成进程组(pgid == pid),可以安全地整组终止,覆盖孙进程。
         let pgid = getpgid(pid)
         if pgid == pid { kill(-pid, SIGTERM) } else { p.terminate() }
-        // 宽限 3s 后升级 SIGKILL(整组优先)。
-        _ = waitExit(p, timeout: 3)
+        // 宽限后升级 SIGKILL(整组优先)。
+        _ = waitExit(p, timeout: graceTimeout)
         if p.isRunning {
             if pgid == pid { kill(-pid, SIGKILL) } else { kill(pid, SIGKILL) }
         }
@@ -335,6 +361,10 @@ final class WorkshopDownloader: ObservableObject {
         expectedSteamID64: String? = nil,
         waitForSubscription: Bool = false
     ) {
+        guard WallpaperUninstallPolicy.isSteamWorkshopID(id) else {
+            Log.write("WorkshopDownloader: 拒绝无效工坊 ID '\(id)'")
+            return
+        }
         DispatchQueue.main.async {
             if self.libraryDirectoryOverride == nil { SteamSubscriptionRegistry.skipAutomaticDownload(false, id: id) }
             // 已有同 id 任务时不重复排队 —— 但**失败/取消的任务是刻意保留在列表里的**(见 finish),
@@ -430,7 +460,8 @@ final class WorkshopDownloader: ObservableObject {
 
     private func refreshConnectionStatus() {
         precondition(Thread.isMainThread)
-        let count = sessionPool.values.filter(sessionIsUsable).count
+        lock.lock(); let sessions = Array(sessionPool.values); lock.unlock()
+        let count = sessions.filter(sessionIsUsable).count
         let preparing = !maintainingSlots.isEmpty
         if connectedSessionCount != count { connectedSessionCount = count }
         if preparingConnection != preparing { preparingConnection = preparing }
@@ -438,9 +469,14 @@ final class WorkshopDownloader: ObservableObject {
 
     private func pooledSession(_ slot: Int) -> Session {
         precondition(Thread.isMainThread)
-        if let session = sessionPool[slot] { return session }
+        lock.lock()
+        if let session = sessionPool[slot] {
+            lock.unlock()
+            return session
+        }
         let session = Session(slot: slot)
-        lock.lock(); sessionPool[slot] = session; lock.unlock()
+        sessionPool[slot] = session
+        lock.unlock()
         return session
     }
 
@@ -452,8 +488,9 @@ final class WorkshopDownloader: ObservableObject {
               maintainingSlots.isEmpty, Date() >= nextConnectionAttempt else { return }
         // 用户排队的下载优先；一次只预连接一个槽位，避免后台登录挤占初始化通道。
         guard !jobs.contains(where: { $0.state == .queued && $0.phase != .subscribing }) else { return }
+        lock.lock(); let poolSnapshot = sessionPool; lock.unlock()
         guard let slot = (0..<maximumConcurrentDownloads).first(where: {
-            !runningSlots.values.contains($0) && !(sessionPool[$0].map(sessionIsUsable) ?? false)
+            !runningSlots.values.contains($0) && !(poolSnapshot[$0].map(sessionIsUsable) ?? false)
         }) else { return }
         let session = pooledSession(slot)
         maintainingSlots.insert(slot)
@@ -471,10 +508,12 @@ final class WorkshopDownloader: ObservableObject {
                     self.nextConnectionAttempt = .distantPast
                     Log.write("WorkshopDownloader: 常驻槽位 \(slot) 已连接")
                 case .failure(let reason, _):
-                    self.connectionFailures += 1
-                    let delay = min(300, self.timeouts.reconnectDelay * pow(2, Double(min(self.connectionFailures - 1, 4))))
-                    self.nextConnectionAttempt = Date().addingTimeInterval(delay)
-                    Log.write("WorkshopDownloader: 常驻槽位 \(slot) 连接失败，\(Int(delay)) 秒后重试 — \(reason)")
+                    if !self.authenticationInProgress && !self.isAuthenticating {
+                        self.connectionFailures += 1
+                        let delay = min(300, self.timeouts.reconnectDelay * pow(2, Double(min(self.connectionFailures - 1, 4))))
+                        self.nextConnectionAttempt = Date().addingTimeInterval(delay)
+                        Log.write("WorkshopDownloader: 常驻槽位 \(slot) 连接失败，\(Int(delay)) 秒后重试 — \(reason)")
+                    }
                 }
                 self.refreshConnectionStatus()
                 self.pump()
@@ -484,19 +523,36 @@ final class WorkshopDownloader: ObservableObject {
     }
 
     func shutdown() {
-        lock.lock(); stopping = true
+        lock.lock(); stopping = true; authenticating = false
         let active = Array(sessionPool.values)
-        let processes = Array(processes.values)
+        let runningProcesses = Array(processes.values)
+        let loginSession = activeLoginSession
+        activeLoginSession = nil
         lock.unlock()
-        DispatchQueue.main.async {
+        if let loginSession { teardownLoginSession(loginSession, sendQuit: false) }
+        let stopTimers = {
             self.connectionTimer?.cancel()
             self.connectionTimer = nil
+            self.stopLogPolling()
             self.connectedSessionCount = 0
             self.preparingConnection = false
         }
-        for p in processes where p.isRunning { p.terminate() }
-        for session in active { if let p = session.process, p.isRunning { p.terminate() } }
-        for session in active { session.group.wait(); shutdownSession(session, graceful: false) }
+        if Thread.isMainThread { stopTimers() }
+        else { DispatchQueue.main.async(execute: stopTimers) }
+        var seen = Set<ObjectIdentifier>()
+        var toTerminate: [Process] = []
+        for p in runningProcesses + active.compactMap(\.process) where p.isRunning {
+            if seen.insert(ObjectIdentifier(p)).inserted { toTerminate.append(p) }
+        }
+        for p in toTerminate { Self.killProcessTree(p, graceTimeout: 1.5) }
+        let deadline = DispatchTime.now() + .seconds(5)
+        for session in active {
+            if session.group.wait(timeout: deadline) == .success {
+                shutdownSession(session, graceful: false)
+            } else if let p = session.process, p.isRunning {
+                Self.killProcessTree(p, graceTimeout: 0.5)
+            }
+        }
     }
 
     /// 独立运行时只复制一次；各下载不能一起写 Homebrew 的 package/config 或默认 Steam 日志。
@@ -625,7 +681,7 @@ final class WorkshopDownloader: ObservableObject {
     /// workerQueue 专用；nil 表示后台预连接，不创建下载条目或安装任何内容。
     private func ensureSessionReady(for id: String?, session: Session) -> SessionReadyResult {
         let wantedAccount = self.wantedAccount
-        func cancelled() -> Bool { isStopping || id.map(isCancelled) == true }
+        func cancelled() -> Bool { isStopping || (id == nil && isAuthenticating) || id.map(isCancelled) == true }
         func phase(_ value: Job.Phase) { if let id { setPhase(id, value, state: .connecting) } }
         if cancelled() { return .failure("用户取消下载") }
         if sessionIsUsable(session) {
@@ -670,15 +726,16 @@ final class WorkshopDownloader: ObservableObject {
 
     private func reportCredentialRejection(for account: String) {
         DispatchQueue.main.async {
+            self.lock.lock(); let active = Array(self.sessionPool.values); self.lock.unlock()
             guard account != "anonymous", self.wantedAccount == account,
-                  !self.sessionPool.values.contains(where: self.sessionIsUsable) else { return }
+                  !active.contains(where: self.sessionIsUsable) else { return }
             self.loginExpired = true
         }
     }
 
     private func launchSteamCMD(_ executable: URL, account wantedAccount: String, id: String?,
                                 session: Session, allowUpdateRelaunch: Bool) -> SessionReadyResult {
-        if isStopping || id.map(isCancelled) == true { return .failure("用户取消下载") }
+        if isStopping || (id == nil && isAuthenticating) || id.map(isCancelled) == true { return .failure("用户取消下载") }
         if let id { setPhase(id, .authenticating, state: .connecting) }
         let log = workerHome(session.slot).appendingPathComponent("Library/Application Support/Steam/logs/bootstrap_log.txt")
         var update = SteamBootstrapUpdate(log: log, start: Date(), idleWindow: timeouts.login)
@@ -753,9 +810,9 @@ final class WorkshopDownloader: ObservableObject {
             if !wasUpdating, update.updating, let id {
                 setPhase(id, .updatingDownloader, state: .connecting)
             }
-            if isStopping {
+            if isStopping || (id == nil && isAuthenticating) {
                 shutdownSession(session, graceful: false)
-                return .failure("下载服务正在退出")
+                return .failure(isStopping ? "下载服务正在退出" : "正在重新登录 SteamCMD")
             }
             if id.map(isCancelled) == true {
                 shutdownSession(session, graceful: false)
@@ -905,11 +962,12 @@ final class WorkshopDownloader: ObservableObject {
     private func pump() {
         guard !isStopping else { return }
         guard !authenticationInProgress else { return }
+        lock.lock(); let poolSnapshot = sessionPool; lock.unlock()
         var freeSlots = (0..<maximumConcurrentDownloads).filter {
             !runningSlots.values.contains($0) && !maintainingSlots.contains($0)
         }.sorted {
-            let lhs = sessionPool[$0].map(sessionIsUsable) ?? false
-            let rhs = sessionPool[$1].map(sessionIsUsable) ?? false
+            let lhs = poolSnapshot[$0].map(sessionIsUsable) ?? false
+            let rhs = poolSnapshot[$1].map(sessionIsUsable) ?? false
             return lhs == rhs ? $0 < $1 : lhs
         }
         for i in jobs.indices {
@@ -920,7 +978,7 @@ final class WorkshopDownloader: ObservableObject {
                 // During background login a second cold slot cannot initialize until the first
                 // releases startupLock. Leave the job queued so that first session can take it.
                 if !maintainingSlots.isEmpty, clientRoute(for: id) == nil,
-                   sessionPool[freeSlots[0]].map(sessionIsUsable) != true {
+                   poolSnapshot[freeSlots[0]].map(sessionIsUsable) != true {
                     continue
                 }
                 let slot = freeSlots.removeFirst()
@@ -1129,6 +1187,9 @@ final class WorkshopDownloader: ObservableObject {
 
     /// 向本条目独享的会话发送命令；超时只重启本条目。
     private func runDownloadCommand(id: String, session: Session) -> DownloadCommandResult {
+        guard WallpaperUninstallPolicy.isSteamWorkshopID(id) else {
+            return DownloadCommandResult(succeeded: false, output: "无效的工坊 ID")
+        }
         guard session.ready, let p = session.process, p.isRunning,
               let input = session.input,
               let command = "workshop_download_item \(appID) \(id)\n".data(using: .utf8) else {
@@ -1261,86 +1322,363 @@ final class WorkshopDownloader: ObservableObject {
         }
     }
 
-    /// 用账号+密码登录一次 steamcmd(让它缓存凭据,后续下载免密)。
-    /// 返回 (成功, 是否需要 Steam Guard 验证码, 提示)。在后台线程调用。
-    private final class LoginOutput {
-        private let lock = NSLock()
-        private var data = Data()
-        func store(_ value: Data) { lock.lock(); data = value; lock.unlock() }
-        func text() -> String {
-            lock.lock(); defer { lock.unlock() }
-            return String(decoding: data, as: UTF8.self)
+    private static func containsControlNewlineOrNul(_ s: String) -> Bool {
+        s.contains("\n") || s.contains("\r") || s.contains("\0")
+    }
+
+    /// 取消正在进行或等待验证码的交互式登录会话，立即释放后台下载调度。
+    func cancelInteractiveLogin() {
+        lock.lock()
+        let session = activeLoginSession
+        activeLoginSession = nil
+        let wasAuth = authenticating
+        authenticating = false
+        lock.unlock()
+        if let session {
+            teardownLoginSession(session, sendQuit: false)
+        }
+        if wasAuth {
+            DispatchQueue.main.async {
+                self.authenticationInProgress = false
+                self.pump()
+                self.maintainConnections()
+            }
         }
     }
 
+    private func teardownLoginSession(_ session: InteractiveLoginSession, sendQuit: Bool) {
+        session.condition.lock()
+        session.cancelled = !sendQuit
+        session.condition.broadcast()
+        session.condition.unlock()
+        if session.process.isRunning {
+            if sendQuit, let q = "quit\n".data(using: .utf8) {
+                try? session.input.fileHandleForWriting.write(contentsOf: q)
+                try? session.input.fileHandleForWriting.close()
+                _ = Self.waitExit(session.process, timeout: 4)
+            }
+            if session.process.isRunning {
+                Self.killProcessTree(session.process, graceTimeout: 0.8)
+            }
+        }
+        try? session.input.fileHandleForWriting.close()
+        session.outputHandle.readabilityHandler = nil
+        session.process.terminationHandler = nil
+    }
+
+    private func abortPrewarmSessionsForLogin() {
+        lock.lock()
+        let active = Array(sessionPool.values)
+        lock.unlock()
+        for session in active {
+            // 只立刻中断正在预连接/空闲的常驻进程；正在传壁纸的槽位留给 barrier 自然收尾。
+            if session.commandID == nil, let p = session.process, p.isRunning {
+                Self.killProcessTree(p, graceTimeout: 0.4)
+            }
+            session.condition.lock()
+            session.condition.broadcast()
+            session.condition.unlock()
+        }
+    }
+
+    private func refreshWorkerLoginCaches() {
+        guard let sourceSteam = loginCacheSource else { return }
+        for slot in 0..<maximumConcurrentDownloads {
+            let targetSteam = workerHome(slot).appendingPathComponent("Library/Application Support/Steam")
+            _ = try? Self.seedLoginCache(from: sourceSteam, to: targetSteam, replacingRejected: true)
+        }
+    }
+
+    static func outputShowsGuardCodePrompt(_ output: String) -> Bool {
+        output.localizedCaseInsensitiveContains("Steam Guard code") ||
+        output.localizedCaseInsensitiveContains("Two-factor code") ||
+        output.localizedCaseInsensitiveContains("Enter the current code") ||
+        output.localizedCaseInsensitiveContains("email auth code") ||
+        output.localizedCaseInsensitiveContains("Steam Guard") && output.contains(":")
+    }
+
+    static func outputShowsMobileConfirmation(_ output: String) -> Bool {
+        output.localizedCaseInsensitiveContains("Waiting for confirmation") ||
+        output.localizedCaseInsensitiveContains("confirm the login") ||
+        output.localizedCaseInsensitiveContains("Steam Mobile")
+    }
+
+    private static func outputShowsInvalidAuthCode(_ output: String) -> Bool {
+        output.localizedCaseInsensitiveContains("Two-factor code mismatch") ||
+        output.localizedCaseInsensitiveContains("Invalid Login Auth Code") ||
+        output.localizedCaseInsensitiveContains("Two-factor activation code mismatch")
+    }
+
+    private static func outputShowsInvalidPassword(_ output: String) -> Bool {
+        output.localizedCaseInsensitiveContains("Invalid Password")
+    }
+
     func login(account: String, password: String, guardCode: String?,
+               onStatus: ((String) -> Void)? = nil,
                completion: @escaping (Bool, Bool, String) -> Void) {
         guard steamcmdPath != nil else { completion(false, false, "未安装 SteamCMD"); return }
+        if Self.containsControlNewlineOrNul(account)
+            || Self.containsControlNewlineOrNul(password)
+            || guardCode.map(Self.containsControlNewlineOrNul) == true {
+            DispatchQueue.main.async { completion(false, false, "账号、密码或验证码包含非法换行符或空字符") }
+            return
+        }
+        func notifyStatus(_ text: String) {
+            guard let onStatus else { return }
+            DispatchQueue.main.async { onStatus(text) }
+        }
         loginQueue.async {
-            // 暂停调度并等现有任务收尾，再更新用户授权缓存。
-            DispatchQueue.main.sync { self.authenticationInProgress = true }
-            defer {
-                DispatchQueue.main.async {
-                    self.authenticationInProgress = false
+            // 如果已有同一账号的活跃登录进程在等验证码，直接向其 stdin 写入验证码，
+            // 省去二次 40+ 秒 SteamCMD 冷启动与服务器探测。
+            var sessionToMonitor: InteractiveLoginSession?
+            var reusingLiveSession = false
+            if let g = guardCode, !g.isEmpty {
+                self.lock.lock()
+                if let existing = self.activeLoginSession,
+                   existing.account == account,
+                   existing.process.isRunning {
+                    sessionToMonitor = existing
+                    reusingLiveSession = true
+                }
+                self.lock.unlock()
+            }
+
+            if let existing = sessionToMonitor, reusingLiveSession {
+                existing.condition.lock()
+                existing.scanCursor = existing.output.count
+                existing.condition.unlock()
+                notifyStatus("正在验证 Steam 令牌验证码…")
+                if let d = (guardCode! + "\n").data(using: .utf8) {
+                    try? existing.input.fileHandleForWriting.write(contentsOf: d)
+                }
+            } else {
+                // 清理旧的交互式登录会话，立刻打断后台预连接（避免 barrier 干等 60–180 秒）。
+                self.lock.lock()
+                let stale = self.activeLoginSession
+                self.activeLoginSession = nil
+                self.authenticating = true
+                self.lock.unlock()
+                if let stale { self.teardownLoginSession(stale, sendQuit: false) }
+
+                DispatchQueue.main.sync { self.authenticationInProgress = true }
+                notifyStatus("正在释放后台下载会话…")
+                self.abortPrewarmSessionsForLogin()
+
+                self.workerQueue.sync(flags: .barrier) {
+                    self.lock.lock()
+                    let active = Array(self.sessionPool.values)
+                    self.lock.unlock()
+                    // 即将刷新登录凭证，直接快速关闭空闲会话，无需逐个等 2 秒 quit 超时。
+                    for session in active { self.shutdownSession(session, graceful: false) }
+                }
+
+                notifyStatus("正在启动 SteamCMD 并连接 Steam 服务器…")
+                guard let p = self.makeSteamCMDProcess(arguments: ["+login", account]) else {
+                    self.finishInteractiveLogin(session: nil, keepAlive: false, success: false,
+                                                needGuard: false, message: "未安装 SteamCMD", completion: completion)
+                    return
+                }
+                // 安全:密码与验证码只经 stdin 传递，绝不放进 argv。
+                let inPipe = Pipe()
+                let outPipe = Pipe()
+                p.standardInput = inPipe
+                p.standardOutput = outPipe
+                p.standardError = outPipe
+
+                let outHandle = outPipe.fileHandleForReading
+                let newSession = InteractiveLoginSession(account: account, process: p,
+                                                         input: inPipe, outputHandle: outHandle)
+                outHandle.readabilityHandler = { handle in
+                    let data = handle.availableData
+                    newSession.condition.lock()
+                    if data.isEmpty {
+                        handle.readabilityHandler = nil
+                        newSession.terminated = true
+                    } else {
+                        newSession.output.append(data)
+                        if newSession.output.count > 262_144 {
+                            let drop = newSession.output.count - 262_144
+                            newSession.output.removeFirst(drop)
+                            newSession.scanCursor = max(0, newSession.scanCursor - drop)
+                        }
+                    }
+                    newSession.condition.broadcast()
+                    newSession.condition.unlock()
+                }
+                p.terminationHandler = { _ in
+                    newSession.condition.lock()
+                    newSession.terminated = true
+                    newSession.condition.broadcast()
+                    newSession.condition.unlock()
+                }
+
+                do {
+                    try p.run()
+                } catch {
+                    outHandle.readabilityHandler = nil
+                    p.terminationHandler = nil
+                    self.finishInteractiveLogin(session: nil, keepAlive: false, success: false,
+                                                needGuard: false, message: "SteamCMD 启动失败：\(error.localizedDescription)",
+                                                completion: completion)
+                    return
+                }
+
+                self.lock.lock()
+                self.activeLoginSession = newSession
+                self.lock.unlock()
+
+                var feed = password + "\n"
+                if let g = guardCode, !g.isEmpty { feed += g + "\n" }
+                if let d = feed.data(using: .utf8) {
+                    try? inPipe.fileHandleForWriting.write(contentsOf: d)
+                }
+                sessionToMonitor = newSession
+            }
+
+            guard let session = sessionToMonitor else { return }
+            let deadline = Date().addingTimeInterval(self.timeouts.login)
+            var notifiedConnecting = false
+            var notifiedMobile = false
+
+            while true {
+                session.condition.lock()
+                let isCancelled = session.cancelled
+                let isTerm = session.terminated || !session.process.isRunning
+                let dataCopy = session.output
+                let cursor = min(session.scanCursor, dataCopy.count)
+                session.condition.unlock()
+
+                if isCancelled || self.isStopping {
+                    self.finishInteractiveLogin(session: session, keepAlive: false, success: false,
+                                                needGuard: false, message: "已取消登录", completion: completion)
+                    return
+                }
+
+                let fullOut = String(decoding: dataCopy, as: UTF8.self)
+                let recentOut = String(decoding: dataCopy.suffix(from: cursor), as: UTF8.self)
+
+                if !notifiedConnecting && fullOut.contains("Logging in user") {
+                    notifiedConnecting = true
+                    notifyStatus("正在验证账号密码，等待 Steam 响应…")
+                }
+
+                if Self.outputShowsLoginSuccess(fullOut) {
+                    notifyStatus("登录成功，正在保存凭证…")
+                    self.finishInteractiveLogin(session: session, keepAlive: false, success: true,
+                                                needGuard: false, message: "登录成功",
+                                                accountOnSuccess: account, completion: completion)
+                    return
+                }
+
+                if Self.outputShowsRateLimit(recentOut) {
+                    self.finishInteractiveLogin(session: session, keepAlive: false, success: false,
+                                                needGuard: false, message: Self.rateLimitMessage, completion: completion)
+                    return
+                }
+
+                if Self.outputShowsInvalidAuthCode(recentOut) {
+                    self.finishInteractiveLogin(session: session, keepAlive: false, success: false,
+                                                needGuard: true, message: "Steam 令牌验证码无效或已过期，请重试",
+                                                completion: completion)
+                    return
+                }
+
+                if Self.outputShowsInvalidPassword(recentOut) {
+                    self.finishInteractiveLogin(session: session, keepAlive: false, success: false,
+                                                needGuard: false, message: "账号或密码错误，请检查后重试",
+                                                completion: completion)
+                    return
+                }
+
+                if Self.outputShowsConnectionFailure(recentOut) {
+                    self.finishInteractiveLogin(session: session, keepAlive: false, success: false,
+                                                needGuard: false, message: "连接 Steam 失败，请检查网络或代理后重试",
+                                                completion: completion)
+                    return
+                }
+
+                if Self.outputShowsUnspecifiedLoginFailure(recentOut) {
+                    self.finishInteractiveLogin(session: session, keepAlive: false, success: false,
+                                                needGuard: false, message: "登录失败，请检查账号密码或令牌状态",
+                                                completion: completion)
+                    return
+                }
+
+                // 第一步检测到需要输入令牌验证码：保持 steamcmd 存活，切到输入界面，输完直接喂进 stdin！
+                if guardCode == nil, Self.outputShowsGuardCodePrompt(recentOut), !Self.outputShowsMobileConfirmation(recentOut) {
+                    self.finishInteractiveLogin(session: session, keepAlive: true, success: false,
+                                                needGuard: true, message: "请输入 Steam 令牌验证码（连接已保持，验证无需重新连接）",
+                                                completion: completion)
+                    return
+                }
+
+                // 检测到手机 Steam App 确认提示：持续等待用户点击确认，确认后直接成功！
+                if !notifiedMobile && Self.outputShowsMobileConfirmation(recentOut) {
+                    notifiedMobile = true
+                    notifyStatus("请在手机 Steam App 上点击「批准」以完成登录…")
+                }
+
+                if isTerm {
+                    let needGuard = Self.outputShowsGuardCodePrompt(fullOut)
+                        || fullOut.localizedCaseInsensitiveContains("Steam Guard")
+                        || fullOut.localizedCaseInsensitiveContains("two-factor")
+                    let msg = needGuard ? "需要 Steam 令牌验证码" : "登录失败，请检查账号密码"
+                    self.finishInteractiveLogin(session: session, keepAlive: false, success: false,
+                                                needGuard: needGuard, message: msg, completion: completion)
+                    return
+                }
+
+                if Date() >= deadline {
+                    self.finishInteractiveLogin(session: session, keepAlive: false, success: false,
+                                                needGuard: false,
+                                                message: notifiedMobile ? "等待手机 Steam 确认超时，请重试" : "连接 Steam 超时，请检查网络或代理后重试",
+                                                completion: completion)
+                    return
+                }
+
+                session.condition.lock()
+                _ = session.condition.wait(until: min(deadline, Date().addingTimeInterval(0.2)))
+                session.condition.unlock()
+            }
+        }
+    }
+
+    private func finishInteractiveLogin(session: InteractiveLoginSession?,
+                                        keepAlive: Bool,
+                                        success: Bool,
+                                        needGuard: Bool,
+                                        message: String,
+                                        accountOnSuccess: String? = nil,
+                                        completion: @escaping (Bool, Bool, String) -> Void) {
+        if !keepAlive {
+            lock.lock()
+            if let session, activeLoginSession === session { activeLoginSession = nil }
+            authenticating = false
+            lock.unlock()
+            if let session {
+                teardownLoginSession(session, sendQuit: success)
+            }
+            if success {
+                refreshWorkerLoginCaches()
+            }
+        }
+        DispatchQueue.main.async {
+            if success, let account = accountOnSuccess {
+                PreferencesStore.shared.steamAccount = account
+                self.loginExpired = false
+                self.connectionFailures = 0
+                self.nextConnectionAttempt = .distantPast
+            }
+            if !keepAlive {
+                self.authenticationInProgress = false
+                if success {
+                    self.prewarm()
+                } else {
                     self.pump()
                     self.maintainConnections()
                 }
             }
-            self.workerQueue.sync(flags: .barrier) {
-                for session in self.sessionPool.values { self.shutdownSession(session, graceful: true) }
-            }
-            guard let p = self.makeSteamCMDProcess(arguments: ["+login", account, "+quit"]) else {
-                DispatchQueue.main.async { completion(false, false, "未安装 SteamCMD") }
-                return
-            }
-            // ⚠ 安全(审计):密码/Steam Guard 验证码**不能**放进 argv。macOS 上同一 uid 的任何进程
-            //   都能用 `ps -ef` / KERN_PROCARGS2 读到完整命令行,登录过程可达数十秒(含等验证码),
-            //   期间账号+密码+验证码三者明文可见。而且 /opt/homebrew/bin/steamcmd 是 shell wrapper、
-            //   steamcmd.sh 又不 exec,同一份 argv 会同时出现在两个进程里。
-            //   改走 stdin:argv 只留账号,密码与验证码经管道喂进去。
-            //   已实测(用不存在的账号验证机制):steamcmd 在 stdin 是管道时仍会打印 "password: "
-            //   并从管道读取,随后正常走登录流程 → 该方式可用。
-            let inPipe = Pipe()
-            p.standardInput = inPipe
-            let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
-            do { try p.run() } catch { DispatchQueue.main.async { completion(false, false, "启动失败") }; return }
-            var feed = password + "\n"
-            if let g = guardCode, !g.isEmpty { feed += g + "\n" }   // 令牌提示紧随密码之后
-            if let d = feed.data(using: .utf8) { inPipe.fileHandleForWriting.write(d) }
-            try? inPipe.fileHandleForWriting.close()   // 必须关,否则 steamcmd 会一直等输入
-            // 读输出不能无限等 EOF：网络无响应时，登录弹窗以前会一直转圈。
-            let captured = LoginOutput()
-            let readComplete = DispatchSemaphore(value: 0)
-            DispatchQueue.global(qos: .utility).async {
-                captured.store(pipe.fileHandleForReading.readDataToEndOfFile())
-                readComplete.signal()
-            }
-            let timedOut = readComplete.wait(timeout: .now() + 120) == .timedOut
-            if timedOut {
-                if p.isRunning { Self.killProcessTree(p) }
-                _ = readComplete.wait(timeout: .now() + 5)
-            }
-            _ = Self.waitExit(p, timeout: 5)
-            let out = captured.text()
-            let success = out.contains("Waiting for user info...OK") || out.contains("Logged in OK")
-            let needGuard = out.contains("Steam Guard") || out.contains("two-factor") || out.contains("Two-factor")
-            DispatchQueue.main.async {
-                if success {
-                    PreferencesStore.shared.steamAccount = account
-                    self.loginExpired = false
-                    self.connectionFailures = 0
-                    self.nextConnectionAttempt = .distantPast
-                    self.prewarm()
-                }
-                let msg: String
-                if success { msg = "登录成功" }
-                else if Self.outputShowsRateLimit(out) { msg = Self.rateLimitMessage }
-                else if timedOut || Self.outputShowsConnectionFailure(out) {
-                    msg = "连接 Steam 超时或失败，请检查网络或代理后重试"
-                } else if needGuard { msg = "需要 Steam 令牌验证码" }
-                else { msg = "登录失败,请检查账号密码" }
-                completion(success, needGuard, msg)
-            }
+            completion(success, needGuard, message)
         }
     }
 
@@ -1419,6 +1757,10 @@ final class WorkshopDownloader: ObservableObject {
         if let process { DispatchQueue.global(qos: .utility).async { Self.killProcessTree(process) } }
         let cleanup = {
             self.removeStagedItem(id)
+            for slot in 0..<self.maximumConcurrentDownloads {
+                try? WorkshopInstallCache.repairManifest(in: self.slotContentRoot(slot), appID: self.appID)
+            }
+            try? WorkshopInstallCache.repairManifest(in: self.stagingRoot, appID: self.appID)
             self.clearTracking(id)
             DispatchQueue.main.async {
                 self.jobs.removeAll { $0.id == id }
@@ -1453,8 +1795,11 @@ final class WorkshopDownloader: ObservableObject {
             if !installed {
                 try? FileManager.default.removeItem(atPath: downloaded)
             }
-            if !keep { self.removeStagedItem(id) }
-            self.removePatchFiles(forID: id)
+            if !keep {
+                self.removeStagedItem(id)
+            } else if installed {
+                self.removePatchFiles(forID: id)
+            }
             self.clearTracking(id)
             DispatchQueue.main.async { self.jobs.removeAll { $0.id == id } }
         }
@@ -1552,13 +1897,16 @@ final class WorkshopDownloader: ObservableObject {
                 if end < cursor.offset { cursor = LogCursor() }
                 if end > cursor.offset {
                     try? file.seek(toOffset: cursor.offset)
-                    let data = (try? file.readToEnd()) ?? Data(); cursor.offset = end
-                    var lines = (cursor.tail + String(decoding: data, as: UTF8.self)).components(separatedBy: "\n")
-                    cursor.tail = lines.popLast() ?? ""
-                    for line in lines {
-                        if line.contains("AppID \(appID)"), let sample = Self.parseDownloadLine(line) { update.samples.append(sample) }
-                        if let rate = Self.parseDownloadRate(line) { update.rates.append(rate) }
-                        if line.contains("Downloading "), line.contains("chunks for depot \(appID)") { update.transferring = true }
+                    let data = (try? file.read(upToCount: 65_536)) ?? Data()
+                    if !data.isEmpty {
+                        cursor.offset += UInt64(data.count)
+                        var lines = (cursor.tail + String(decoding: data, as: UTF8.self)).components(separatedBy: "\n")
+                        cursor.tail = lines.popLast() ?? ""
+                        for line in lines {
+                            if line.contains("AppID \(appID)"), let sample = Self.parseDownloadLine(line) { update.samples.append(sample) }
+                            if let rate = Self.parseDownloadRate(line) { update.rates.append(rate) }
+                            if line.contains("Downloading "), line.contains("chunks for depot \(appID)") { update.transferring = true }
+                        }
                     }
                 }
             }

@@ -706,6 +706,8 @@ final class SceneRenderEngine {
     /// blit UV 是 y 向下，交互/场景 cursor UV 是 y 向上，因此位置偏移的 y 需取反。
     private var cursorUVOffset: SIMD2<Float> { SIMD2(blitUVOffset.x, -blitUVOffset.y) }
     private var weEffects: WEEffectChain?                          // 转译特效引擎(真 WE shader)
+    private lazy var textureLoader = MTKTextureLoader(device: device)
+    private var lastEncodeSize: (Int, Int) = (0, 0)
     // in-engine 路径已调通。默认:manifest 里有的 effect 都走真 WE shader,除 denylist:
     //  - cursorripple:已有专门的 3-pass 流体模拟(CursorRippleSim),走 projectlayer 路径,不用这条。
     // godrays/depthparallax/xray 曾在此 denylist(均「洗白」),现已修真因并移除:
@@ -1104,6 +1106,8 @@ final class SceneRenderEngine {
     // MARK: - 加载场景
 
     func load(document: SceneDocument, source: SceneSource) {
+        weEffects?.resetSceneCaches()
+        lastEncodeSize = (0, 0)
         auditLines.removeAll()   // 渲染审计:新场景重新收集加载期事件/警告
         renderGapsBase = []; loadGaps = []   // 渲染缺口:新场景重新收集(特效缺口@1612 + 加载期失败 throughout)
         sceneHasTimeFilter = document.hasTimeFilter   // 含时间滤镜脚本 → 施加时段昼夜色彩分级
@@ -1172,7 +1176,7 @@ final class SceneRenderEngine {
         } else {
             proj = matOrtho(width: canvas.x, height: canvas.y)
         }
-        let loader = MTKTextureLoader(device: device)
+        let loader = textureLoader
 
         // ── 3D 透视场景(.mdl 模型 + 透视相机 + 深度):太阳系 3662790108 / 土星 3589454154 等 ──
         // orthogonalprojection=null → isPerspective。加载 .mdl 几何 + 材质 + 世界矩阵,建 viewProj。
@@ -1340,7 +1344,7 @@ final class SceneRenderEngine {
                 }
                 tex = t.0
                 textState = TextLayerState(desc: td, lastString: TextLayerRenderer.currentString(td))
-            } else if layer.isSolid, layer.effects.contains(where: { weEffects?.usesAudioSpectrum($0.weName) == true }) {
+            } else if layer.isSolid, layer.effects.contains(where: { weEffects?.usesAudioSpectrum($0.weName, combos: $0.weCombos as [String: Any]) == true }) {
                 // 音频可视化 solidlayer(如 audioline,非标准 Simple_Audio_Bars):用**透明**底,真 WE shader 据
                 // 系统频谱在其上画曲线(无曲线处透明),叠在场景上(用白底会变白块)。需音频捕获。
                 // 底纹理分辨率 = **层实际尺寸**(非旧的固定 1024×512):① audioline 曲线粗细按归一化设(如 0.001),
@@ -2233,7 +2237,7 @@ final class SceneRenderEngine {
         layers = result
         // 2D NSL 宿主(白影轻扬):时钟居中——渲实际文字宽 → 203 offset() 算居中 origin(见 nsl2DRecenterClock)。
         nsl2DClockOrigin.removeAll(); nsl2DClockText.removeAll()
-        if nsl2DHost != nil { nsl2DRecenterClock(loader: MTKTextureLoader(device: device)) }
+        if nsl2DHost != nil { nsl2DRecenterClock(loader: textureLoader) }
         // ⭐阴影软化分组(2026-06-19):把带 renderIntoComposeId 的 image 后代归到目标 composelayer 的
         //   childImageLayerIndices(渲进它 FBO 走 opacity 软化 + 在它 z 位身后合成),并标记后代主场景跳过。
         //   SceneModel 已 gate(WP_NO_COMPOSE_IMAGE_FBO 时 renderIntoComposeId=nil → 此处空转零回归)。
@@ -2413,7 +2417,7 @@ final class SceneRenderEngine {
         func effectUsesAudio(_ e: LayerEffect) -> Bool {
             // ① AUDIOPROCESSING combo 非 0;② 或 effect 直接声明 g_AudioSpectrum*(如 audioline,无此 combo)。
             if let v = e.weCombos["AUDIOPROCESSING"], (Int(v) ?? 0) != 0 { return true }
-            return weEffects?.usesAudioSpectrum(e.weName) ?? false
+            return weEffects?.usesAudioSpectrum(e.weName, combos: e.weCombos as [String: Any]) ?? false
         }
         // 基础材质(genericimage)自身可带 AUDIOPROCESSING combo(频谱可视化直接做在 material pass,
         // 而非 effect)。此前只看 LayerEffect.weCombos,漏判这类壁纸 → currentAudio16 空 → 材质频谱恒 0、不出条。
@@ -2421,7 +2425,7 @@ final class SceneRenderEngine {
             if let v = l.materialCombos["AUDIOPROCESSING"], (Int(v) ?? 0) != 0 { return true }
             // 与 effect 路径同口径:基础材质 shader 自身若声明 g_AudioSpectrum*(频谱可视化做在 material pass,
             // 无 AUDIOPROCESSING combo)也要采集音频,否则 buildMaterialUniforms 写全 0、条恒静止。
-            if let sh = l.materialShader, weEffects?.usesAudioSpectrum("material/\(sh)") == true { return true }
+            if let sh = l.materialShader, weEffects?.usesAudioSpectrum("material/\(sh)", combos: l.materialCombos as [String: Any]) == true { return true }
             return false
         }
         hasAudioReactiveFX = result.contains { $0.effects.contains(where: effectUsesAudio) }
@@ -3154,11 +3158,20 @@ final class SceneRenderEngine {
         usesAudio = true
     }
 
-    /// 释放音频捕获 + 停壁纸音频(场景停止/切换时调用,避免泄漏/串声)。
+    /// 释放音频捕获 + 停壁纸音频 + 清理特效池缓存(场景停止/切换时调用,避免泄漏/串声)。
     /// 与 acquireAudioOnce 严格对称:一次 acquire ↔ 一次 release。
-    func releaseAudio() { if usesAudio { AudioCapture.shared.release(); usesAudio = false }; audioPlayback.stop() }
+    func releaseAudio() {
+        if usesAudio { AudioCapture.shared.release(); usesAudio = false }
+        audioPlayback.stop()
+        weEffects?.resetSceneCaches()
+        lastEncodeSize = (0, 0)
+    }
 
-    deinit { if usesAudio { AudioCapture.shared.release() }; audioPlayback.stop() }
+    deinit {
+        if usesAudio { AudioCapture.shared.release() }
+        audioPlayback.stop()
+        weEffects?.resetSceneCaches()
+    }
 
     /// 诊断:当前所有粒子组的实例总数 + pipeline 是否就绪 + 首组样例。
     var particleDiagnostics: String {
@@ -3268,7 +3281,7 @@ final class SceneRenderEngine {
             var events: [String] = []
             if sec != nsl2DLastSecond { nsl2DLastSecond = sec; events = ["secondlyRandom", "clockUpdate"] }
             h.tick(runtime: time, frametime: 1.0 / 60.0, periodicEvents: events)
-            if !events.isEmpty { nsl2DRecenterClock(loader: MTKTextureLoader(device: device)) }
+            if !events.isEmpty { nsl2DRecenterClock(loader: textureLoader) }
         }
         for i in boneLayerIndices {
             guard let mesh = layers[i].puppetMesh, let pose = layers[i].bonePose else { continue }
@@ -3905,7 +3918,7 @@ final class SceneRenderEngine {
         // 文本图层(时钟/日期):每秒检查一次,字符串变了才重渲染纹理。
         if hasText, lastTextRefresh < 0 || time - lastTextRefresh >= 1.0 {
             lastTextRefresh = time
-            let loader = MTKTextureLoader(device: device)
+            let loader = textureLoader
             for i in layers.indices {
                 guard let ts = layers[i].text else { continue }
                 // 3D 场景:文字内容来自**宿主**(单-context+shared,能算出 dis/ang/clock;per-layer 脚本无 shared 算不出)。
@@ -4190,7 +4203,7 @@ final class SceneRenderEngine {
     private static func solidEffectCanvasSize(_ layer: LayerDesc, weEffects: WEEffectChain?) -> (Int, Int)? {
         guard layer.isSolid, !layer.frameBufferInput else { return nil }
         // 音频频谱 solidlayer 已由透明底图路径处理(见上)。
-        if layer.effects.contains(where: { weEffects?.usesAudioSpectrum($0.weName) == true }) { return nil }
+        if layer.effects.contains(where: { weEffects?.usesAudioSpectrum($0.weName, combos: $0.weCombos as [String: Any]) == true }) { return nil }
         // 非空间(逐像素一致)的纯颜色特效名:这些在 1×1 上即可,不需层尺寸画布。
         let uniformOnly: Set<String> = ["tint", "opacity", "pulse"]
         let hasSpatialFX = layer.effects.contains { eff in
@@ -5216,7 +5229,7 @@ final class SceneRenderEngine {
             // 整帧底图特效(frame_builder 的 _rt_FullFrameBuffer):若本层有此类特效,先把该层之下
             // 已合成场景画进 sceneBelowForEffects,供 g_Texture3=backgroundTexture 采样(否则退白→冲白)。
             sceneBelowForEffects = nil
-            if layers[i].effects.contains(where: { we.needsFrameBuffer($0.weName) && !Self.weDenied.contains($0.weName) }) {
+            if layers[i].effects.contains(where: { we.needsFrameBuffer($0.weName, combos: $0.weCombos as [String: Any]) && !Self.weDenied.contains($0.weName) }) {
                 sceneBelowForEffects = compositeSceneBelow(upTo: i, commandBuffer: cmd)
             }
             // g_Texture0 的 flags:仅**第一个**跑的特效拿图层贴图的真实 flags;之后 current 是上一特效
@@ -5282,7 +5295,7 @@ final class SceneRenderEngine {
                 }
                 // 需要整帧底图的特效(frame_builder 的 g_Texture3=_rt_FullFrameBuffer):喂「该层之下
                 // 已合成场景」底图。暂用 sceneBelowTex(下方),空则退该层输入(仍非白,不会冲白)。
-                let fb: MTLTexture? = we.needsFrameBuffer(eff.weName) ? (sceneBelowForEffects ?? layers[i].texture) : nil
+                let fb: MTLTexture? = we.needsFrameBuffer(eff.weName, combos: eff.weCombos as [String: Any]) ? (sceneBelowForEffects ?? layers[i].texture) : nil
                 // footprint 只用于**链中第一个跑的特效**:其 input 是完整场景 FBO,由 run 的 composelayer copy
                 // pass 转成层 [0,1] 空间(lwe 首 copy pass);之后 current 已是层空间输出 → footprint=nil(后续特效
                 // 在层 FBO 内全屏跑,对齐 lwe effect 各 pass)。
@@ -7066,6 +7079,11 @@ final class SceneRenderEngine {
             Log.write("SceneRenderEngine: 呈现纹理分配失败，跳过本帧")
             return false
         }
+        let encodeSize = (encodeTex.width, encodeTex.height)
+        if lastEncodeSize != (0, 0) && lastEncodeSize != encodeSize {
+            weEffects?.resetSceneCaches()
+        }
+        lastEncodeSize = encodeSize
         // 审计修复#2:限制在途帧到 3(三重缓冲),编码前 wait、完成时 signal。静态场景(只画一帧)也不死锁:
         // value=3 留足余量,且每帧都成对 wait/signal。
         // ⭐2026-06-24 切壁纸间歇卡死修:wait 加 timeout(100ms)。原 wait() 无限阻塞——切壁纸时 frameTick 持

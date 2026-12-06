@@ -20,11 +20,25 @@ extension SceneSource {
 /// 已解包的壁纸文件夹。
 final class FolderSceneSource: SceneSource {
     let root: URL
-    init(root: URL) { self.root = root }
+    private let resolvedRootComponents: [String]
+
+    init(root: URL) {
+        self.root = root
+        self.resolvedRootComponents = root.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+    }
 
     func data(for relativePath: String) -> Data? {
         let normalized = relativePath.replacingOccurrences(of: "\\", with: "/")
-        return try? Data(contentsOf: root.appendingPathComponent(normalized))
+        guard !normalized.isEmpty,
+              !normalized.hasPrefix("/"),
+              !normalized.contains("\0") else { return nil }
+        let parts = normalized.split(separator: "/")
+        guard !parts.contains("..") else { return nil }
+        let resolved = root.appendingPathComponent(normalized).standardizedFileURL.resolvingSymlinksInPath()
+        let resolvedParts = resolved.pathComponents
+        guard resolvedParts.count > resolvedRootComponents.count,
+              resolvedParts.starts(with: resolvedRootComponents) else { return nil }
+        return try? Data(contentsOf: resolved)
     }
 
     var allPaths: [String] {
@@ -47,44 +61,54 @@ final class FolderSceneSource: SceneSource {
 ///   + data blob(每个文件数据 = blob[offset ..< offset+size],offset 相对 blob 起点 = 头部结束处)。
 /// 注:offset 基准 / 字节序由后台逆向 agent 二次确认,如有出入此处微调。
 final class PackageSceneSource: SceneSource {
-    private let bytes: [UInt8]
+    let pkgURL: URL
+    private let data: Data
     private var entries: [String: (offset: Int, size: Int)] = [:]
 
     init?(pkgURL: URL) {
-        guard let d = try? Data(contentsOf: pkgURL) else { return nil }
-        self.bytes = [UInt8](d)
+        guard let d = try? Data(contentsOf: pkgURL, options: .mappedIfSafe) else { return nil }
+        self.pkgURL = pkgURL
+        self.data = d
         guard parse() else { return nil }
     }
 
-    private func u32(_ i: Int) -> UInt32 {
-        UInt32(bytes[i]) | (UInt32(bytes[i + 1]) << 8) | (UInt32(bytes[i + 2]) << 16) | (UInt32(bytes[i + 3]) << 24)
-    }
-
     private func parse() -> Bool {
-        var off = 0
-        func need(_ n: Int) -> Bool { n >= 0 && off + n <= bytes.count }
-        func readI32() -> Int? {
-            guard need(4) else { return nil }
-            let v = Int(Int32(bitPattern: u32(off))); off += 4; return v
-        }
-        func readStr() -> String? {
-            guard let len = readI32(), need(len) else { return nil }
-            let s = String(bytes: bytes[off..<off + len], encoding: .utf8); off += len; return s
-        }
+        data.withUnsafeBytes { rawBuf in
+            let total = rawBuf.count
+            var off = 0
+            func need(_ n: Int) -> Bool { n >= 0 && n <= total - off }
+            func readI32() -> Int? {
+                guard need(4) else { return nil }
+                let v = UInt32(rawBuf[off])
+                    | (UInt32(rawBuf[off + 1]) << 8)
+                    | (UInt32(rawBuf[off + 2]) << 16)
+                    | (UInt32(rawBuf[off + 3]) << 24)
+                off += 4
+                return Int(Int32(bitPattern: v))
+            }
+            func readStr() -> String? {
+                guard let len = readI32(), need(len) else { return nil }
+                let slice = UnsafeRawBufferPointer(rebasing: rawBuf[off..<(off + len)])
+                let s = String(bytes: slice, encoding: .utf8)
+                off += len
+                return s
+            }
 
-        guard let magic = readStr(), magic.hasPrefix("PKGV") else { return false }
-        guard let count = readI32(), count >= 0, count < 1_000_000 else { return false }
+            guard let magic = readStr(), magic.hasPrefix("PKGV") else { return false }
+            guard let count = readI32(), count >= 0, count < 1_000_000 else { return false }
 
-        var temp: [(String, Int, Int)] = []
-        for _ in 0..<count {
-            guard let name = readStr(), let o = readI32(), let s = readI32() else { return false }
-            temp.append((name, o, s))
+            var temp: [(String, Int, Int)] = []
+            temp.reserveCapacity(min(count, 4096))
+            for _ in 0..<count {
+                guard let name = readStr(), let o = readI32(), let s = readI32() else { return false }
+                temp.append((name, o, s))
+            }
+            let blobBase = off
+            for (name, o, s) in temp {
+                entries[normalize(name)] = (blobBase + o, s)
+            }
+            return !entries.isEmpty
         }
-        let blobBase = off
-        for (name, o, s) in temp {
-            entries[normalize(name)] = (blobBase + o, s)
-        }
-        return !entries.isEmpty
     }
 
     private func normalize(_ p: String) -> String {
@@ -93,8 +117,8 @@ final class PackageSceneSource: SceneSource {
 
     func data(for relativePath: String) -> Data? {
         guard let e = entries[normalize(relativePath)] else { return nil }
-        guard e.offset >= 0, e.size >= 0, e.offset + e.size <= bytes.count else { return nil }
-        return Data(bytes[e.offset..<e.offset + e.size])
+        guard e.offset >= 0, e.size >= 0, e.offset <= data.count, e.size <= data.count - e.offset else { return nil }
+        return data.subdata(in: e.offset..<(e.offset + e.size))
     }
 
     var allPaths: [String] { Array(entries.keys) }

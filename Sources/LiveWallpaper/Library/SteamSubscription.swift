@@ -214,6 +214,11 @@ final class SteamWebSession: NSObject, ObservableObject {
         return await restore(interactive: true)
     }
 
+    private final class VaultBox<T>: @unchecked Sendable {
+        let value: T
+        init(_ value: T) { self.value = value }
+    }
+
     @MainActor
     private func restore(interactive: Bool) async -> Bool {
         let generation = revision
@@ -223,8 +228,9 @@ final class SteamWebSession: NSObject, ObservableObject {
         if observe(current) != nil { return true }
         if !interactive && defaults.bool(forKey: invalidSnapshot) { return false }
 
+        let loader = VaultBox(interactive ? loadSnapshot : loadSilently)
         let snapshot: [HTTPCookie]? = await withCheckedContinuation { result in
-            vaultQueue.async { result.resume(returning: interactive ? self.loadSnapshot() : self.loadSilently()) }
+            vaultQueue.async { result.resume(returning: loader.value()) }
         }
         guard generation == revision else { return false }
         guard let snapshot else {
@@ -247,7 +253,9 @@ final class SteamWebSession: NSObject, ObservableObject {
         if stale && usable.count != snapshot.count {
             // The explicit login was allowed to open this item. Purge its rejected
             // pair, keeping remembered-device cookies, without holding up the UI.
-            vaultQueue.async { _ = self.saveSnapshot(usable) }
+            let saver = VaultBox(saveSnapshot)
+            let payload = VaultBox(usable)
+            vaultQueue.async { _ = saver.value(payload.value) }
         }
         let keys = Set(latest.map(Self.cookieIdentity))
         for cookie in usable where !keys.contains(Self.cookieIdentity(cookie)) {
@@ -503,7 +511,9 @@ enum SteamSubscription {
 
             // 独立 ephemeral session 不落磁盘缓存/系统 Cookie；请求只使用上面从 Keychain/WebKit
             // 取得的显式 Cookie header，避免 URLSession 自己保存另一套过期身份。
-            URLSession(configuration: .ephemeral).dataTask(with: req) { data, response, error in
+            let session = URLSession(configuration: .ephemeral)
+            session.dataTask(with: req) { data, response, error in
+                defer { session.finishTasksAndInvalidate() }
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                 let outcome = classifier(code, data, error, response?.url)
                 DispatchQueue.main.async {

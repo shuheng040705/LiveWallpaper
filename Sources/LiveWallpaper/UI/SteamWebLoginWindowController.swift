@@ -129,6 +129,45 @@ final class SteamWebLoginWindowController: NSObject, NSWindowDelegate, WKNavigat
         finish(success: false)
     }
 
+    static func isAllowedLoginURL(_ url: URL) -> Bool {
+        if url.absoluteString.lowercased() == "about:blank" { return true }
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443,
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        let allowedHosts: Set<String> = [
+            "steamcommunity.com",
+            "store.steampowered.com",
+            "help.steampowered.com",
+            "login.steampowered.com",
+            "checkout.steampowered.com",
+        ]
+        return allowedHosts.contains(host)
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let destination = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        if navigationAction.targetFrame?.isMainFrame == false {
+            let scheme = destination.scheme?.lowercased()
+            let allowed = ["https", "about", "data", "blob"].contains(scheme)
+            decisionHandler(allowed ? .allow : .cancel)
+            return
+        }
+        if Self.isAllowedLoginURL(destination) {
+            decisionHandler(.allow)
+        } else {
+            Log.write("SteamWebLogin: blocked navigation to \(destination.host ?? destination.scheme ?? "unknown")")
+            decisionHandler(.cancel)
+        }
+    }
+
     @available(macOS 12.0, *)
     func webView(_ webView: WKWebView,
                  requestMediaCapturePermissionFor origin: WKSecurityOrigin,

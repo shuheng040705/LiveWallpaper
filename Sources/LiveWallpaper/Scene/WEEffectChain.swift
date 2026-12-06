@@ -252,7 +252,8 @@ final class WEEffectChain {
     }
     // apply(对应 pkg apply.frag,BLENDMODE=31 additive bloom):5 tap 求和 × 0.4 × tint,
     //   结果 = base + bloom*(alpha)。stepSize = 1/分辨率(对齐 pkg apply.vert v_StepSize)。
-    struct ApplyArgs { float alpha; float3 tint; float stepX; float stepY; };
+    // 全部用标量 float(4B 对齐,24B),避免 float3 16B 对齐/大小导致与 Swift 传参错位或越界读。
+    struct ApplyArgs { float alpha; float tintR; float tintG; float tintB; float stepX; float stepY; };
     fragment float4 bloom_apply(VOut in [[stage_in]],
                                 constant ApplyArgs& a [[buffer(0)]],
                                 texture2d<float> g_Bloom [[texture(0)]],
@@ -267,7 +268,7 @@ final class WEEffectChain {
             b += g_Bloom.sample(smp, in.uv + ss.zy).rgb;
             b += g_Bloom.sample(smp, in.uv + ss.xw).rgb;
             b += g_Bloom.sample(smp, in.uv + ss.zw).rgb;
-            b *= 0.4 * a.tint;
+            b *= 0.4 * float3(a.tintR, a.tintG, a.tintB);
             outc = base.rgb + b * a.alpha;   // ApplyBlending(31) = A + B*opacity(additive)
         }
         return float4(outc, base.a);
@@ -296,7 +297,7 @@ final class WEEffectChain {
 
     /// 忠实 bloom 链(单尺度 /4 近似)。input = 该层(已 composelayer copy 进层空间的)纹理;返回叠加辉光后的层纹理。
     /// 参数取 pkg 合并版 pkgParams(threshold/gamma/strength/radius/Tint/opacity,大小写不敏感),缺则 WE 默认。
-    private func runFaithfulBloom(input: MTLTexture, pkgParams: [String: Any], commandBuffer cmd: MTLCommandBuffer) -> MTLTexture? {
+    private func runFaithfulBloom(input: MTLTexture, pkgParams: [String: Any], poolKey: String, commandBuffer cmd: MTLCommandBuffer) -> MTLTexture? {
         guard let pl = bloomPipelines else { return nil }
         // 大小写不敏感取参(pkg "Threshold"/"Gamma"/"Tint" 等);缺则 WE shader 注解默认。
         func p(_ key: String, _ def: Float) -> Float {
@@ -322,7 +323,7 @@ final class WEEffectChain {
         let bw = max(1, fullW / 4), bh = max(1, fullH / 4)
         guard let buf1 = renderTarget("_bloomfix_b1", width: bw, height: bh),
               let buf2 = renderTarget("_bloomfix_b2", width: bw, height: bh),
-              let outTex = makeTarget(width: fullW, height: fullH) else { return nil }
+              let outTex = pooledTarget(poolKey, "bloom_out", width: fullW, height: fullH) else { return nil }
 
         func encode(_ ps: MTLRenderPipelineState, target: MTLTexture,
                     tex0: MTLTexture, tex1: MTLTexture? = nil,
@@ -354,10 +355,8 @@ final class WEEffectChain {
         var bV = (Float(radius), texX, texY, Float(1.0))
         withUnsafeBytes(of: &bV) { encode(pl.blur, target: buf1, tex0: buf2, args: $0.baseAddress!, argLen: $0.count) }
         // pass3 apply:buf1(辉光)+ input(底)→ outTex(全尺寸)。stepSize = 1/辉光缓冲尺寸(5-tap 邻域)。
-        // ApplyArgs std140:float alpha; float3 tint(16B 对齐)→ tint 在 offset 16;stepX/Y 在 28/32。
-        var ap = (Float(alpha), Float(0), Float(0), Float(0),   // alpha + 3 pad(对齐 float3)
-                  tnt.x, tnt.y, tnt.z,                          // tint(offset 16)
-                  texX, texY)                                   // stepX/Y(offset 28/32)
+        // ApplyArgs 为 6 个连续标量 float(24B):alpha, tintR, tintG, tintB, stepX, stepY。
+        var ap = (Float(alpha), tnt.x, tnt.y, tnt.z, texX, texY)
         withUnsafeBytes(of: &ap) { encode(pl.apply, target: outTex, tex0: buf1, tex1: input, args: $0.baseAddress!, argLen: $0.count) }
         return outTex
     }
@@ -414,14 +413,14 @@ final class WEEffectChain {
         wt.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &wpx, bytesPerRow: 4)
         self.whiteTex = wt
 
-        // manifest:优先 app bundle,回退到开发目录 Tools/generated。
+        // manifest:优先 app bundle,回退到开发目录 tools/generated。
         // 诊断钩子 WP_MANIFEST_DIR=<dir>:强制从指定目录读 WEEffects.json + we_effects/(隔离 worktree 验证,
         // 绕过 Bundle.main 落到 /Applications 的部署版)。未设=正常行为。
         let envDir = WPEnv.vars["WP_MANIFEST_DIR"]
         let candidates = [
             envDir.map { URL(fileURLWithPath: $0).appendingPathComponent("WEEffects.json") },
             Bundle.main.resourceURL?.appendingPathComponent("WEEffects.json"),   // bundle: 与 we_effects/ 同级
-            URL(fileURLWithPath: NSString(string: "~/Developer/LiveWallpaper/Tools/generated/WEEffects.json").expandingTildeInPath)
+            URL(fileURLWithPath: NSString(string: "~/Developer/LiveWallpaper/tools/generated/WEEffects.json").expandingTildeInPath)
         ].compactMap { $0 }
         guard let mfURL = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
               let data = try? Data(contentsOf: mfURL),
@@ -525,7 +524,7 @@ final class WEEffectChain {
     /// 预热某 effect 在给定 combos 下选中变体的全部 pass 管线(与 run() 同路径,结果进 pipeCache)。
     func prewarm(effect: String, combos: [String: Any]) {
         if WPEnv.vars["WP_NO_FX_PREWARM"] != nil { return }
-        guard let key = resolvedKey(effect), let edef = manifest[key],
+        guard let key = comboAwareKey(effect, combos: combos), let edef = manifest[key],
               let def = Self.selectVariant(edef, combos: combos) else { return }
         for p in def.passes where p.vert != nil && p.frag != nil {
             _ = pipeline(p)
@@ -542,8 +541,8 @@ final class WEEffectChain {
 
     /// 该 effect 是否有采样器默认绑定 WE 渲染目标(_rt_*,如 frame_builder 的 _rt_FullFrameBuffer)。
     /// 命中则引擎需提供「该层之下已合成场景」底图喂 run(frameBuffer:),否则该槽退白 → 冲白。
-    func needsFrameBuffer(_ effect: String) -> Bool {
-        guard let key = resolvedKey(effect), let e = manifest[key] else { return false }
+    func needsFrameBuffer(_ effect: String, combos: [String: Any] = [:]) -> Bool {
+        guard let key = comboAwareKey(effect, combos: combos), let e = manifest[key] else { return false }
         for v in e.variants {
             for p in v.passes {
                 for (_, m) in p.uniformMeta {
@@ -560,8 +559,8 @@ final class WEEffectChain {
     /// (uniformMeta 只含有 material/combo 标注的常量)。旧版只扫 uniformMeta → 对全库 g_AudioSpectrum 系
     /// shader(2846660316 SHAPE 系、audioline、各 Simple_Audio_Bars)恒返回 false → 不采集音频 → 条恒 0 不绘制。
     /// 这是「很多壁纸音频条根本不出现」的系统性真因(对照 lwe:CPass 对每个 pass 无条件绑 g_AudioSpectrum)。
-    func usesAudioSpectrum(_ effect: String) -> Bool {
-        guard let key = resolvedKey(effect), let e = manifest[key] else { return false }
+    func usesAudioSpectrum(_ effect: String, combos: [String: Any] = [:]) -> Bool {
+        guard let key = comboAwareKey(effect, combos: combos), let e = manifest[key] else { return false }
         for v in e.variants {
             for p in v.passes {
                 for (name, _) in p.uniformMeta where name.hasPrefix("g_AudioSpectrum") { return true }
@@ -696,12 +695,20 @@ final class WEEffectChain {
         if let v = p.vert {
             var vb = buildMaterialUniforms(v, meta: p.uniformMeta, mvp: mvp, model: model,
                                            color: color, ambient: ambient, constants: constants, audio: audio)
-            enc.setVertexBytes(&vb, length: vb.count, index: v.ubuf)
+            if vb.count > 2048, let buf = device.makeBuffer(bytes: &vb, length: vb.count, options: .storageModeShared) {
+                enc.setVertexBuffer(buf, offset: 0, index: v.ubuf)
+            } else {
+                enc.setVertexBytes(&vb, length: vb.count, index: v.ubuf)
+            }
         }
         guard let f = p.frag else { return false }
         var fb = buildMaterialUniforms(f, meta: p.uniformMeta, mvp: mvp, model: model,
                                        color: color, ambient: ambient, constants: constants, audio: audio)
-        enc.setFragmentBytes(&fb, length: fb.count, index: f.ubuf)
+        if fb.count > 2048, let buf = device.makeBuffer(bytes: &fb, length: fb.count, options: .storageModeShared) {
+            enc.setFragmentBuffer(buf, offset: 0, index: f.ubuf)
+        } else {
+            enc.setFragmentBytes(&fb, length: fb.count, index: f.ubuf)
+        }
         for s in f.samplers {
             let tex: MTLTexture
             switch s.name {
@@ -829,11 +836,26 @@ final class WEEffectChain {
         utilCache[ref] = entry; return entry
     }
 
-    private func renderTarget(_ name: String, width: Int, height: Int, format: MTLPixelFormat = .bgra8Unorm) -> MTLTexture? {
-        // 键含格式:同名 FBO 在不同 format 间不复用(实际同名恒同 format,format 入键只为防呆 + 让浮点块与默认块分桶)。
-        let key = format == .bgra8Unorm ? "\(name)@\(width)x\(height)" : "\(name)@\(width)x\(height)#\(format.rawValue)"
+    private func rtPoolKey(_ name: String, width: Int, height: Int, format: MTLPixelFormat, poolKey: String = "") -> String {
+        let scope = poolKey.isEmpty ? "" : "\(poolKey)|"
+        return format == .bgra8Unorm
+            ? "\(scope)\(name)@\(width)x\(height)"
+            : "\(scope)\(name)@\(width)x\(height)#\(format.rawValue)"
+    }
+
+    private func renderTarget(_ name: String, width: Int, height: Int, format: MTLPixelFormat = .bgra8Unorm, poolKey: String = "") -> MTLTexture? {
+        // 键含 poolKey 与格式:不同图层/特效不串用同名反馈 FBO,不同 format 间也不串桶。
+        let key = rtPoolKey(name, width: width, height: height, format: format, poolKey: poolKey)
         if let t = rtPool[key] { return t }
         let t = makeTarget(width: width, height: height, format: format); rtPool[key] = t; return t
+    }
+
+    /// 切换场景时清理场景级纹理与参数解析缓存(保留可跨场景复用的 libCache/pipeCache/utilCache)。
+    func resetSceneCaches() {
+        outPool.removeAll()
+        rtPool.removeAll()
+        lightshaftRampCache.removeAll()
+        parseFloatsCache.removeAll()
     }
 
     // MARK: - Uniform 装填
@@ -1103,7 +1125,7 @@ final class WEEffectChain {
     /// 该 combo key 必须**真被本特效消费**(其它变体声明过该 key,或它出现在请求里且本特效有多变体=combo 系统活跃)。
     /// 返回空 = 该特效请求的 combo 都有对应变体(渲染准确)。
     func unsupportedCombos(_ effect: String, combos: [String: Any]) -> [String] {
-        guard !combos.isEmpty, let key = resolvedKey(effect), let def = manifest[key], def.variants.count > 1 else { return [] }
+        guard !combos.isEmpty, let key = comboAwareKey(effect, combos: combos), let def = manifest[key], def.variants.count > 1 else { return [] }
         let want = combos.mapValues { v -> String in
             if let n = v as? NSNumber { return n.intValue == Int(n.doubleValue) ? "\(n.intValue)" : "\(n.floatValue)" }
             return "\(v)"
@@ -1215,7 +1237,7 @@ final class WEEffectChain {
         // 用合并版 pkgParams 取真值参数(threshold/gamma/strength/radius/Tint/opacity)。WP_NO_BLOOM_FIX=1 退回原链。
         if key == "workshop/2822917890/bloom",
            WPEnv.vars["WP_NO_BLOOM_FIX"] == nil,
-           let out = runFaithfulBloom(input: input, pkgParams: pkgParams, commandBuffer: cmd) {
+           let out = runFaithfulBloom(input: input, pkgParams: pkgParams, poolKey: poolKey, commandBuffer: cmd) {
             return out
         }
         let w = input.width, h = input.height
@@ -1224,36 +1246,68 @@ final class WEEffectChain {
         // 审计修复 #3:同名 FBO 在「一次 run 内」必须用**一致**的尺寸键,否则跨帧反馈(乒乓/swap)断链。
         // 此前预填与 renderTarget 各自按所在 pass 的 targetScale 重算 "name@WxH":若同名 FBO 在不同 scale
         // 的 pass 间出现(或预填用 A 的 scale、渲染用 B 的 scale),会取到不同的纹理块,反馈数据丢失。
-        // 修法:为每个 FBO 名预解析一个**唯一**尺寸 —— 取该名**首次**作为 target 出现时的 targetScale 算出的
-        // 尺寸,后续所有引用(预填 / 渲染 / swap)都用它。单 scale 特效里每个名只一种尺寸 → 与旧行为完全一致。
+        // 修法:为每个 FBO 名预解析一个**唯一**尺寸 —— 取该名**首次**作为渲染 target 出现时的 targetScale 算出的
+        // 尺寸,再补齐只作 swap/copy 源或目标的命名 FBO(如 _rt_SmokeDye1),后续所有引用(预填 / 渲染 / swap / copy)都用它。
         var nameSize: [String: (w: Int, h: Int)] = [:]
         // R5:每个命名 FBO 的像素格式(取该名**首次**作为渲染 target 出现时的 targetFormat;无 = 默认 bgra8)
         // 与跨帧持久标记 unique。同名 FBO 恒同 format/unique(WE 按 fbos[] 名定义)→ 取首次即可。
         var nameFormat: [String: MTLPixelFormat] = [:]
         var nameUnique: Set<String> = []
-        for p in def.passes {
+        for p in def.passes where p.command == nil && p.copy != true {
             guard let tname = p.target, nameSize[tname] == nil else { continue }
             let s = max(1, p.targetScale ?? 1)
             nameSize[tname] = (max(1, w / s), max(1, h / s))
             nameFormat[tname] = Self.pixelFormat(for: p.targetFormat)
             if p.targetUnique == true { nameUnique.insert(tname) }
         }
-        func fmtFor(_ name: String) -> MTLPixelFormat { nameFormat[name] ?? .bgra8Unorm }
-        // 跨帧持久键:format 入键(与 renderTarget 完全一致)。供预填 / swap / copy 对齐,避免浮点块与默认块串桶。
-        func rtKey(_ name: String, _ sz: (w: Int, h: Int), _ fmt: MTLPixelFormat) -> String {
-            fmt == .bgra8Unorm ? "\(name)@\(sz.w)x\(sz.h)" : "\(name)@\(sz.w)x\(sz.h)#\(fmt.rawValue)"
+        // 补齐命令 pass(swap/copy)引入的命名 FBO:例如 fluidsimulation 里 _rt_SmokeDye1 只作 swap source、
+        // 从不作渲染 target,若不录入 nameSize,下一帧预填会跳过它导致反馈链断裂。
+        for p in def.passes where p.command != nil || p.copy == true {
+            if p.command == "swap", let aName = p.source, let bName = p.target {
+                let peerSz = nameSize[bName] ?? nameSize[aName] ?? (w, h)
+                let peerFmt = nameFormat[bName] ?? nameFormat[aName] ?? Self.pixelFormat(for: p.targetFormat)
+                if aName != "previous", nameSize[aName] == nil {
+                    nameSize[aName] = peerSz
+                    nameFormat[aName] = peerFmt
+                }
+                if bName != "previous", nameSize[bName] == nil {
+                    nameSize[bName] = peerSz
+                    nameFormat[bName] = peerFmt
+                }
+            } else if (p.command == "copy" || p.copy == true), let dstName = p.target {
+                if dstName != "previous", nameSize[dstName] == nil {
+                    if let srcName = p.source, srcName == "previous" {
+                        nameSize[dstName] = (w, h)
+                        nameFormat[dstName] = input.pixelFormat
+                    } else if let srcName = p.source, let srcSz = nameSize[srcName] {
+                        nameSize[dstName] = srcSz
+                        nameFormat[dstName] = nameFormat[srcName] ?? Self.pixelFormat(for: p.targetFormat)
+                    } else {
+                        let s = max(1, p.targetScale ?? 1)
+                        nameSize[dstName] = (max(1, w / s), max(1, h / s))
+                        nameFormat[dstName] = Self.pixelFormat(for: p.targetFormat)
+                    }
+                    if p.targetUnique == true { nameUnique.insert(dstName) }
+                }
+            }
         }
-        // 本 run 内按 FBO 名拿目标纹理(用一致尺寸键 + 格式),供 swap / 渲染共用,避免重算 scale 取错块。
+        func fmtFor(_ name: String) -> MTLPixelFormat { nameFormat[name] ?? .bgra8Unorm }
+        // 跨帧持久键:poolKey + format 入键(与 renderTarget 完全一致)。不同图层不互相覆盖反馈 FBO,
+        // 浮点块与默认块也不串桶。
+        func rtKey(_ name: String, _ sz: (w: Int, h: Int), _ fmt: MTLPixelFormat) -> String {
+            rtPoolKey(name, width: sz.w, height: sz.h, format: fmt, poolKey: poolKey)
+        }
+        // 本 run 内按 FBO 名拿目标纹理(用一致尺寸键 + 格式 + poolKey),供 swap / 渲染共用,避免重算 scale 取错块。
         func targetForName(_ name: String) -> MTLTexture? {
             let sz = nameSize[name] ?? (w, h)
-            return renderTarget(name, width: sz.w, height: sz.h, format: fmtFor(name))
+            return renderTarget(name, width: sz.w, height: sz.h, format: fmtFor(name), poolKey: poolKey)
         }
         // "previous" = 特效的**输入图**(恒定;如 godrays/bloom apply 要把光束/辉光叠回原图),不是滚动的上一 pass 输出。
         var named: [String: MTLTexture] = ["previous": input]
-        // 跨帧累积预填(motionblur 等):named 每次 run() 重置,但持久(unique)FBO 的内容已留在跨帧
-        // 存活的 rtPool 里。把本 effect 各 pass 的命名 target 从 rtPool 预填进 named(尺寸/格式用上面解析的
-        // 一致键),让首 pass 读到上一帧累积。仅预填已存在(跑过≥1帧)的;首帧没有 → pass0 的历史槽退白,1~2 帧收敛。
-        for (tname, sz) in nameSize {
+        // 跨帧累积预填(motionblur/fluidsimulation 等):named 每次 run() 重置,但持久(unique)/swap 反馈 FBO 的内容
+        // 已留在跨帧存活的 rtPool 里。把本 effect 各命名 FBO(含 swap-only source)从 rtPool 预填进 named
+        // (尺寸/格式/poolKey 用上面解析的一致键),让首 pass 读到上一帧累积。仅预填已存在(跑过≥1帧)的。
+        for (tname, sz) in nameSize where tname != "previous" {
             if let t = rtPool[rtKey(tname, sz, fmtFor(tname))] { named[tname] = t }
         }
         var lastOut: MTLTexture = input
@@ -1265,7 +1319,7 @@ final class WEEffectChain {
             if p.command != nil || p.copy == true {
                 if (p.command == "copy" || p.copy == true),
                    let srcName = p.source, let dstName = p.target, let src = named[srcName],
-                   let dst = renderTarget(dstName, width: src.width, height: src.height, format: src.pixelFormat),
+                   let dst = renderTarget(dstName, width: src.width, height: src.height, format: src.pixelFormat, poolKey: poolKey),
                    let blit = cmd.makeBlitCommandEncoder() {
                     blit.copy(from: src, sourceSlice: 0, sourceLevel: 0,
                               sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
@@ -1286,20 +1340,19 @@ final class WEEffectChain {
                 else if p.command == "swap",
                         let aName = p.source, let bName = p.target {
                     // 乒乓对的两块尺寸恒相同。但 swap 的 source(如 _rt_SmokeDye1)可能只作 swap 源、从不作渲染
-                    // target → 不在 nameSize 里;此时用对端(target,如 _rt_SmokeDye2,有渲染 pass 记过尺寸)的
-                    // 尺寸推断,避免源退成全分辨率与对端(半分辨率)错配。两端都缺则退输入全分辨率。
+                    // target → 已在上方 nameSize/nameFormat 预解析中按对端补齐,此处仍保留对端推断兜底。
                     let bSz = nameSize[bName] ?? nameSize[aName] ?? (w, h)
                     let aSz = nameSize[aName] ?? bSz
-                    // R5:乒乓两端格式相同(WE 同名定义);swap 源若只作 swap、不作渲染 target(不在 nameFormat)
+                    // R5:乒乓两端格式相同(WE 同名定义);swap 源若只作 swap、不作渲染 target
                     // 则用对端格式推断,确保浮点速度/压力场不退成 bgra8。
                     let bFmt = nameFormat[bName] ?? nameFormat[aName] ?? .bgra8Unorm
                     let aFmt = nameFormat[aName] ?? bFmt
-                    if let aTex = named[aName] ?? renderTarget(aName, width: aSz.w, height: aSz.h, format: aFmt),
-                       let bTex = named[bName] ?? renderTarget(bName, width: bSz.w, height: bSz.h, format: bFmt) {
+                    if let aTex = named[aName] ?? renderTarget(aName, width: aSz.w, height: aSz.h, format: aFmt, poolKey: poolKey),
+                       let bTex = named[bName] ?? renderTarget(bName, width: bSz.w, height: bSz.h, format: bFmt, poolKey: poolKey) {
                         // named 引用对调(同 run 内后续 pass 取到对调后的块)。
                         named[aName] = bTex
                         named[bName] = aTex
-                        // 持久 rtPool 引用对调(用与 renderTarget 完全一致的尺寸/格式键,保证跨帧预填命中)。
+                        // 持久 rtPool 引用对调(用与 renderTarget 完全一致的 poolKey/尺寸/格式键,保证跨帧预填命中)。
                         rtPool[rtKey(aName, aSz, aFmt)] = bTex
                         rtPool[rtKey(bName, bSz, bFmt)] = aTex
                     }

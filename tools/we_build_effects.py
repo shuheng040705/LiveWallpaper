@@ -30,8 +30,14 @@ MSL_DIR = os.path.join(OUT, "we_effects")
 # 原先只列「全库实测用到的」effect(省构建)。现改为转译**全部**内置 effect(用户要求补全):
 # 自动发现 $WE/effects 下所有 effect(排除 _empty 占位)。转译失败的会被记进
 # WEEffects.fail.json 并大声报错,不影响其余 manifest 生成。
-USED = sorted(d for d in os.listdir(os.path.join(WE, "effects"))
-              if os.path.isdir(os.path.join(WE, "effects", d)) and d != "_empty")
+def _discover_used_effects():
+    effects_dir = os.path.join(WE, "effects")
+    if not os.path.isdir(effects_dir):
+        return []
+    return sorted(d for d in os.listdir(effects_dir)
+                  if os.path.isdir(os.path.join(effects_dir, d)) and d != "_empty")
+
+USED = _discover_used_effects()
 
 import re
 
@@ -97,6 +103,8 @@ def extract_uniform_meta(src):
 
 def reflect(spv):
     r = subprocess.run(["spirv-cross", spv, "--reflect"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError("spirv-cross --reflect: " + (r.stderr or r.stdout)[-600:])
     j = json.loads(r.stdout)
     uniforms = []
     for t in j.get("types", {}).values():
@@ -137,15 +145,28 @@ def transpile_stage(eff_shaders_dir, shader_base, stage, combos, vary_locs, link
     glsl = T.preprocess(path, stage, combos, vary_locs,
                         search_dirs=[eff_shaders_dir] + list(extra_search_dirs or []),
                         link_src=link_src, bound_slots=bound_slots)
-    g = tempfile.NamedTemporaryFile("w", suffix="." + stage, delete=False); g.write(glsl); g.close()
+    g = tempfile.NamedTemporaryFile("w", suffix="." + stage, delete=False)
     spv = g.name + ".spv"
-    r = subprocess.run(["glslangValidator", "-V", "-S", stage, g.name, "-o", spv], capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"glslang {stage}: " + (r.stdout or r.stderr)[-200:])
-    msl = subprocess.run(["spirv-cross", spv, "--msl", "--msl-version", "20000"], capture_output=True, text=True).stdout
-    uniforms = reflect(spv)                       # uniform 布局(offset)走 SPIR-V 反射
-    samplers, ubuf = parse_msl_resources(msl)     # 贴图/sampler/buffer 索引走 MSL 真实签名
-    return msl, uniforms, samplers, ubuf
+    try:
+        with g:
+            g.write(glsl)
+        r = subprocess.run(["glslangValidator", "-V", "-S", stage, g.name, "-o", spv], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"glslang {stage}: " + (r.stdout or r.stderr)[-600:])
+        r2 = subprocess.run(["spirv-cross", spv, "--msl", "--msl-version", "20000"], capture_output=True, text=True)
+        if r2.returncode != 0:
+            raise RuntimeError(f"spirv-cross {stage}: " + (r2.stderr or r2.stdout)[-600:])
+        msl = T._fix_agx_oscilloscope(r2.stdout)
+        uniforms = reflect(spv)                       # uniform 布局(offset)走 SPIR-V 反射
+        samplers, ubuf = parse_msl_resources(msl)     # 贴图/sampler/buffer 索引走 MSL 真实签名
+        return msl, uniforms, samplers, ubuf
+    finally:
+        for tmp_path in (g.name, spv):
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
 
 # ---- .tex 纹理格式(供 item 3 TEX0FORMAT 注入)----
 # .tex 头:NUL 结尾 magic "TEXVxxxx",再 NUL 结尾 "TEXIxxxx",随后 7 个 int32 LE,第 1 个即 format。
@@ -184,45 +205,46 @@ def tex0format_combo(t0_name, tex_reader):
         return {"TEX0FORMAT": "9"}
     return {}
 
-def resolve_shader(pass_obj):
-    """pass → shader basename(如 'effects/waterwaves')。"""
-    mat = pass_obj.get("material")
-    if mat:
-        mp = os.path.join(WE, "effects", "_x_", mat)  # 占位,下面用绝对
-    sh = pass_obj.get("shader")
-    return sh
-
 def scene_combos():
     """扫全库 scene,收集每个 effect 实际用到的 combo 组合(变体)。"""
-    import struct, glob
-    ROOT = os.path.expanduser("~/Library/Application Support/CrossOver/Bottles/Steam/drive_c/Program Files (x86)/Steam/steamapps/workshop/content/431960")
-    def unpack(p):
-        b=open(p,'rb').read();o=0;ml=struct.unpack_from('<i',b,o)[0];o+=4;mg=b[o:o+ml].decode('utf-8','ignore');o+=ml
-        if not mg.startswith('PKGV'):return None
-        n=struct.unpack_from('<i',b,o)[0];o+=4;e=[]
-        for _ in range(n):
-            nl=struct.unpack_from('<i',b,o)[0];o+=4;nm=b[o:o+nl].decode('utf-8','ignore');o+=nl
-            of=struct.unpack_from('<i',b,o)[0];o+=4;sz=struct.unpack_from('<i',b,o)[0];o+=4;e.append((nm,of,sz))
-        base=o;return {nm.replace('\\','/'):b[base+of:base+of+sz] for nm,of,sz in e}
     out = {}
-    for pkg in sorted(glob.glob(os.path.join(ROOT,'*','scene.pkg'))):
-        files=unpack(pkg)
-        if not files: continue
-        scene=next((_parse_json_lenient(v.decode('utf-8','ignore')) for k,v in files.items() if k.endswith('scene.json')),None)
-        if not scene: continue
+    for pkg in sorted(glob.glob(os.path.join(WORKSHOP, "*", "scene.pkg"))):
+        files = pkg_files(pkg)
+        if not files:
+            continue
+        scene = next((_parse_json_lenient(v.decode("utf-8", "ignore"))
+                      for k, v in files.items() if k.endswith("scene.json")), None)
+        if not scene:
+            continue
         def visit(o):
-            if isinstance(o,dict):
-                for e in (o.get('effects') or []):
-                    if not isinstance(e,dict): continue
-                    f=e.get('file','')
-                    if 'effects/' not in f: continue
-                    nm=f.split('effects/')[1].split('/')[0]
-                    for ps in (e.get('passes') or []):
-                        c=ps.get('combos') if isinstance(ps,dict) else None
-                        if c: out.setdefault(nm,set()).add(tuple(sorted((k,str(v)) for k,v in c.items())))
-                for v in o.values(): visit(v)
-            elif isinstance(o,list):
-                for v in o: visit(v)
+            if isinstance(o, dict):
+                for e in (o.get("effects") or []):
+                    if not isinstance(e, dict):
+                        continue
+                    f = (e.get("file") or "").replace("\\", "/")
+                    if "effects/" not in f:
+                        continue
+                    rest = f.split("effects/", 1)[1]
+                    if rest.startswith("workshop/"):
+                        nm = rest[:-len("/effect.json")] if rest.endswith("/effect.json") else rest
+                    else:
+                        nm = rest.split("/", 1)[0]
+                    if not nm:
+                        continue
+                    merged = {}
+                    for ps in (e.get("passes") or []):
+                        c = ps.get("combos") if isinstance(ps, dict) else None
+                        if isinstance(c, dict) and c:
+                            norm = {k: str(v) for k, v in c.items()}
+                            out.setdefault(nm, set()).add(tuple(sorted(norm.items())))
+                            merged.update(norm)
+                    if merged:
+                        out.setdefault(nm, set()).add(tuple(sorted(merged.items())))
+                for v in o.values():
+                    visit(v)
+            elif isinstance(o, list):
+                for v in o:
+                    visit(v)
         visit(scene)
     return out
 
@@ -579,28 +601,27 @@ def build_workshop_effect(eff_key, pkg_path, combos, ckey, force_slots=None, slo
     edef = _parse_json_lenient(files[ejson_rel].decode("utf-8", "ignore"))
     # pkg 内 shaders/* → 临时目录(保留 'shaders/' 之后的相对路径)。shader base 形如
     # 'workshop/2822917890/effects/blur_gaussian',故 search_dir = 该临时根。
-    shdir = _pkg_shader_dir(pkg_path, files)
-    def reader(rel):  # material 相对 pkg 根
-        v = files.get(rel.replace("\\", "/"))
-        return v.decode("utf-8", "ignore") if v is not None else None
-    def tex_reader(rel):  # .tex 二进制(item 3 TEX0FORMAT),相对 pkg 根
-        return files.get(rel.replace("\\", "/"))
-    return build_effect_passes(edef, combos, ckey, shdir, reader, tex_reader, force_slots=force_slots,
-                               slots_by_pass=slots_by_pass)
+    shdir = tempfile.mkdtemp(prefix="we_pkgsh_")
+    try:
+        _extract_pkg_shaders(files, shdir)
+        def reader(rel):  # material 相对 pkg 根
+            v = files.get(rel.replace("\\", "/"))
+            return v.decode("utf-8", "ignore") if v is not None else None
+        def tex_reader(rel):  # .tex 二进制(item 3 TEX0FORMAT),相对 pkg 根
+            return files.get(rel.replace("\\", "/"))
+        return build_effect_passes(edef, combos, ckey, shdir, reader, tex_reader, force_slots=force_slots,
+                                   slots_by_pass=slots_by_pass)
+    finally:
+        shutil.rmtree(shdir, ignore_errors=True)
 
-_shader_dir_cache = {}
-def _pkg_shader_dir(pkg_path, files):
-    if pkg_path in _shader_dir_cache:
-        return _shader_dir_cache[pkg_path]
-    d = tempfile.mkdtemp(prefix="we_pkgsh_")
+def _extract_pkg_shaders(files, dest_dir):
     for k, v in files.items():
         if k.startswith("shaders/"):
             rel = k[len("shaders/"):]
-            fp = os.path.join(d, rel)
+            fp = os.path.join(dest_dir, rel)
             os.makedirs(os.path.dirname(fp), exist_ok=True)
-            open(fp, "wb").write(v)
-    _shader_dir_cache[pkg_path] = d
-    return d
+            with open(fp, "wb") as fh:
+                fh.write(v)
 
 def record_scene_passes(effect, combo_sets, slots_by_combo):
     """Record an effect's scene permutations and texture overrides per permutation and pass."""

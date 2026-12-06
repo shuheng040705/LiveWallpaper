@@ -1388,15 +1388,41 @@ struct PuppetMesh {
             }
         }
         // worldBind = 父链累乘;invBind = inverse(worldBind)
+        // 按拓扑/记忆化顺序计算:兼容 parent 索引 > child 索引并安全打断环;奇异矩阵退回单位阵避免 NaN 污染蒙皮。
         var invBind = [simd_float4x4]()
         var worldBind = [simd_float4x4]()
         if !parent.isEmpty {
-            worldBind = [simd_float4x4](repeating: matrix_identity_float4x4, count: parent.count)
-            for bIdx2 in 0..<parent.count {
-                let p = parent[bIdx2]
-                worldBind[bIdx2] = (p >= 0 && p < parent.count) ? worldBind[p] * localBind[bIdx2] : localBind[bIdx2]
+            let count = parent.count
+            worldBind = [simd_float4x4](repeating: matrix_identity_float4x4, count: count)
+            var state = [UInt8](repeating: 0, count: count) // 0=unvisited, 1=visiting, 2=done
+            for start in 0..<count where state[start] == 0 {
+                var chain: [Int] = []
+                var cur = start
+                while state[cur] == 0 {
+                    state[cur] = 1
+                    chain.append(cur)
+                    let p = parent[cur]
+                    if p >= 0 && p < count && p != cur {
+                        cur = p
+                    } else {
+                        break
+                    }
+                }
+                for idx in chain.reversed() {
+                    let p = parent[idx]
+                    if p >= 0 && p < count && p != idx && state[p] == 2 {
+                        worldBind[idx] = worldBind[p] * localBind[idx]
+                    } else {
+                        worldBind[idx] = localBind[idx]
+                    }
+                    state[idx] = 2
+                }
             }
-            invBind = worldBind.map { $0.inverse }
+            invBind = worldBind.map { m in
+                let det = m.determinant
+                guard det.isFinite, abs(det) >= 1e-10 else { return matrix_identity_float4x4 }
+                return m.inverse
+            }
         }
 
         // ---- MDAT 部件间挂点:u8 + u32(ptr) + u16 count;每条 = u16 boneIdx + cstr name + 16×f32 行主序矩阵 ----

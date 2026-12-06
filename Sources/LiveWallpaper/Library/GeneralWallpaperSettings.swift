@@ -148,9 +148,24 @@ final class GeneralWallpaperSettings: ObservableObject {
     //   所以不能拿 amount 作为关闭整个鼠标输入的条件。pkg 无视差则面板不显示此开关。
     // 直接从 scene 源读 general 节(轻量,无需建整套渲染场景),按 id 缓存(每壁纸只解一次)。
     private struct ParallaxInfo { let cameraParallax: Bool }
+    private static let maxParallaxCacheEntries = 512
     private static var parallaxCache: [String: ParallaxInfo] = [:]
     // mouseParallax(无用户覆盖时)会被渲染线程 60fps 调用 → 缓存读写须加锁(主线程面板也读)。
     private static let parallaxCacheLock = NSLock()
+
+    /// 失效单张壁纸的视差缓存(例如壁纸重装/更新后)。
+    static func invalidateCache(forID id: String) {
+        parallaxCacheLock.lock()
+        parallaxCache.removeValue(forKey: id)
+        parallaxCacheLock.unlock()
+    }
+
+    /// 清空全部视差缓存(例如切换壁纸库目录后)。
+    static func clearCache() {
+        parallaxCacheLock.lock()
+        parallaxCache.removeAll()
+        parallaxCacheLock.unlock()
+    }
 
     private static func parallaxInfo(_ id: String) -> ParallaxInfo {
         parallaxCacheLock.lock()
@@ -174,6 +189,9 @@ final class GeneralWallpaperSettings: ObservableObject {
             info = ParallaxInfo(cameraParallax: cp)
         }
         parallaxCacheLock.lock()
+        if parallaxCache.count >= maxParallaxCacheEntries {
+            parallaxCache.removeAll(keepingCapacity: true)
+        }
         parallaxCache[id] = info
         parallaxCacheLock.unlock()
         return info

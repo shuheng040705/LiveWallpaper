@@ -20,8 +20,12 @@ final class SubscriptionsModel: ObservableObject {
     @Published var unsubscribeError: String?
     private var pendingUnsubscribeCount = 0
     private var unsubscribeFailures: [String] = []
+    private var unsubscribeQueue: [Row] = []
+    private var activeUnsubscribeCount = 0
+    private static let maxConcurrentUnsubscribes = 3
 
     var selectedCount: Int { rows.filter { $0.selected }.count }
+    var downloadableSelectedCount: Int { rows.filter { $0.selected && !$0.isInstalled }.count }
     var notInstalledCount: Int { rows.filter { !$0.isInstalled }.count }
 
     func load() {
@@ -122,9 +126,18 @@ final class SubscriptionsModel: ObservableObject {
     }
 
     private func performUnsubscribe(_ todo: [Row]) {
-        for r in todo {
+        unsubscribeQueue = todo
+        activeUnsubscribeCount = 0
+        drainUnsubscribeQueue()
+    }
+
+    private func drainUnsubscribeQueue() {
+        while activeUnsubscribeCount < Self.maxConcurrentUnsubscribes, !unsubscribeQueue.isEmpty {
+            let r = unsubscribeQueue.removeFirst()
+            activeUnsubscribeCount += 1
             SteamSubscription.unsubscribe(id: r.id) { [weak self] outcome in
                 guard let self else { return }
+                self.activeUnsubscribeCount -= 1
                 switch outcome {
                 case .success(let message):
                     Log.write("Unsubscribe \(r.id): OK — \(message)")
@@ -153,6 +166,8 @@ final class SubscriptionsModel: ObservableObject {
                     if !self.unsubscribeFailures.isEmpty {
                         self.unsubscribeError = self.unsubscribeFailures.joined(separator: "\n")
                     }
+                } else {
+                    self.drainUnsubscribeQueue()
                 }
             }
         }
@@ -257,10 +272,10 @@ struct SubscriptionsSheet: View {
                         model.downloadSelected()
                         closePanel()
                     } label: {
-                        Text("下载选中 (\(model.selectedCount))")
+                        Text("下载选中 (\(model.downloadableSelectedCount))")
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(model.selectedCount == 0 || model.isUnsubscribing)
+                    .disabled(model.downloadableSelectedCount == 0 || model.isUnsubscribing)
                 }
                 .padding(12)
             }

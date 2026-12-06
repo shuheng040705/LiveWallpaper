@@ -60,7 +60,6 @@ private struct FloatingScrollIndicatorModifier: ViewModifier {
     // WP_SCROLLBAR_DEBUG=1 时强制常显(截图验证用),生产为 false 走正常淡入淡出。
     @State private var visible = WPEnv.vars["WP_SCROLLBAR_DEBUG"] != nil
     @State private var hideWork: DispatchWorkItem?
-    @State private var isHovering = false
 
     // 指示器外观常量
     private let trackInset: CGFloat = 6      // 距右边缘
@@ -75,6 +74,8 @@ private struct FloatingScrollIndicatorModifier: ViewModifier {
                 content
                     .coordinateSpace(name: "wpScroll")
                     .onPreferenceChange(ScrollOffsetKey.self) { m in
+                        guard abs(m.offset - metrics.offset) >= 0.5
+                           || abs(m.contentHeight - metrics.contentHeight) >= 0.5 else { return }
                         metrics = m
                         pulse()
                     }
@@ -86,6 +87,10 @@ private struct FloatingScrollIndicatorModifier: ViewModifier {
                     .animation(.easeOut(duration: visible ? 0.18 : 0.5), value: visible)
                     .allowsHitTesting(false)
             }
+        }
+        .onDisappear {
+            hideWork?.cancel()
+            hideWork = nil
         }
     }
 
@@ -103,20 +108,16 @@ private struct FloatingScrollIndicatorModifier: ViewModifier {
             let maxOffset = max(0, metrics.contentHeight - viewport)         // 可滚动距离
             let progress = maxOffset > 0 ? min(1, max(0, metrics.offset / maxOffset)) : 0
             let thumbY = (trackHeight - thumbHeight) * (forceVisible ? 0.5 : progress)
-            let w = isHovering ? thumbWidth + 3 : thumbWidth
 
             // 实底色(半透明白)打底,确保任意背景与离屏渲染下都清晰可见;再叠玻璃材质+细描边出玻璃质感。
             Capsule(style: .continuous)
-                .fill(forceVisible ? AnyShapeStyle(Color.red) : AnyShapeStyle(Color.white.opacity(isHovering ? 0.42 : 0.28)))
+                .fill(forceVisible ? AnyShapeStyle(Color.red) : AnyShapeStyle(Color.white.opacity(0.28)))
                 .background(Capsule(style: .continuous).fill(.ultraThinMaterial))
                 .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5))
-                .frame(width: forceVisible ? 14 : w, height: thumbHeight)
+                .frame(width: forceVisible ? 14 : thumbWidth, height: thumbHeight)
                 .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
                 .offset(y: thumbY)
                 .frame(maxHeight: .infinity, alignment: .top)
-                .animation(.easeOut(duration: 0.12), value: isHovering)
-                .contentShape(Capsule().inset(by: -10))
-                .onHover { isHovering = $0; if $0 { pulse() } }
         }
     }
 
@@ -126,7 +127,7 @@ private struct FloatingScrollIndicatorModifier: ViewModifier {
         hideWork?.cancel()
         guard !forceVisible else { return }
         let work = DispatchWorkItem {
-            if !isHovering { withAnimation(.easeOut(duration: 0.5)) { visible = false } }
+            withAnimation(.easeOut(duration: 0.5)) { visible = false }
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: work)

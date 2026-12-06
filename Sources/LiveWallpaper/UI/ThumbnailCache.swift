@@ -8,11 +8,25 @@ final class ThumbnailCache {
     private let largeCache = NSCache<NSURL, NSImage>()   // 首页 hero 大图(独立缓存,避免与卡片 520px 版本撞键)
     private let queue = DispatchQueue(label: "thumbnail", qos: .utility, attributes: .concurrent)
 
+    private let remoteLock = NSLock()
+    private var remoteInFlight: [URL: [(NSImage?) -> Void]] = [:]
+
     private init() {
-        // 缩略图/大图缓存加 count 上限:整库(上百张)逐张浏览时,520px 缩略图与 2880px hero 大图(每张可达
+        // 缩略图/大图缓存加 count 与字节成本上限:整库(上百张)逐张浏览时,520px 缩略图与 2880px hero 大图(每张可达
         // 数十 MB)会在内存里越积越多。NSCache 本就会在内存吃紧时逐出,这里再加显式上限把常驻量压住。
         cache.countLimit = 300        // 卡片缩略图较小,留多些
+        cache.totalCostLimit = 96 * 1024 * 1024
         largeCache.countLimit = 12    // hero 大图很大,只留最近少量
+        largeCache.totalCostLimit = 128 * 1024 * 1024
+    }
+
+    private static func imageCost(_ image: NSImage) -> Int {
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return max(1, rep.pixelsWide * rep.pixelsHigh * 4)
+        }
+        let w = max(1, Int(image.size.width))
+        let h = max(1, Int(image.size.height))
+        return max(1, w * h * 4)
     }
 
     func thumbnail(for url: URL, maxPixel: CGFloat = 520, completion: @escaping (NSImage?) -> Void) {
@@ -22,7 +36,7 @@ final class ThumbnailCache {
         }
         queue.async {
             let image = Self.downsample(url: url, maxPixel: maxPixel)
-            if let image { self.cache.setObject(image, forKey: url as NSURL) }
+            if let image { self.cache.setObject(image, forKey: url as NSURL, cost: Self.imageCost(image)) }
             DispatchQueue.main.async { completion(image) }
         }
     }
@@ -35,7 +49,7 @@ final class ThumbnailCache {
         }
         queue.async {
             let image = Self.downsample(url: url, maxPixel: 2880)
-            if let image { self.largeCache.setObject(image, forKey: url as NSURL) }
+            if let image { self.largeCache.setObject(image, forKey: url as NSURL, cost: Self.imageCost(image)) }
             DispatchQueue.main.async { completion(image) }
         }
     }
@@ -69,10 +83,12 @@ final class ThumbnailCache {
 
     /// 按「最近访问时间」保留、超预算的删掉。每次进程只跑一次,放后台低优先级。
     private func pruneRemoteDiskIfNeeded() {
-        guard !didPruneRemoteDisk else { return }
+        remoteLock.lock()
+        guard !didPruneRemoteDisk else { remoteLock.unlock(); return }
         didPruneRemoteDisk = true
-        let dir = remoteDiskDir
+        remoteLock.unlock()
         DispatchQueue.global(qos: .utility).async {
+            let dir = self.remoteDiskDir
             let fm = FileManager.default
             let keys: [URLResourceKey] = [.contentAccessDateKey, .fileSizeKey]
             guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys) else { return }
@@ -97,21 +113,43 @@ final class ThumbnailCache {
         }
     }
 
-    func remoteThumbnail(for url: URL, completion: @escaping (NSImage?) -> Void) {
+    private func finishRemote(_ url: URL, image: NSImage?) {
+        remoteLock.lock()
+        let callbacks = remoteInFlight.removeValue(forKey: url) ?? []
+        remoteLock.unlock()
+        DispatchQueue.main.async {
+            for cb in callbacks { cb(image) }
+        }
+    }
+
+    func remoteThumbnail(for url: URL, maxPixel: CGFloat = 1280, completion: @escaping (NSImage?) -> Void) {
         pruneRemoteDiskIfNeeded()   // 每进程一次,后台清理超预算的旧缓存
         if let cached = cache.object(forKey: url as NSURL) { completion(cached); return }
-        // 磁盘缓存:重启后内存缓存空,从磁盘读(快),不再每次重新下载。
-        let diskFile = remoteDiskFile(for: url)
+
+        remoteLock.lock()
+        if remoteInFlight[url] != nil {
+            remoteInFlight[url]?.append(completion)
+            remoteLock.unlock()
+            return
+        }
+        remoteInFlight[url] = [completion]
+        remoteLock.unlock()
+
+        // 磁盘缓存:重启后内存缓存空,从磁盘下采样读回(快),不再每次重新下载。
         DispatchQueue.global(qos: .utility).async {
-            if let data = try? Data(contentsOf: diskFile), let image = NSImage(data: data) {
-                self.cache.setObject(image, forKey: url as NSURL)
-                DispatchQueue.main.async { completion(image) }
+            let diskFile = self.remoteDiskFile(for: url)
+            if let image = Self.downsample(url: diskFile, maxPixel: maxPixel) {
+                self.cache.setObject(image, forKey: url as NSURL, cost: Self.imageCost(image))
+                self.finishRemote(url, image: image)
                 return
             }
             self.remoteSession.dataTask(with: url) { data, _, _ in
-                let image = data.flatMap { NSImage(data: $0) }
-                if let image, let data { self.cache.setObject(image, forKey: url as NSURL); try? data.write(to: diskFile) }
-                DispatchQueue.main.async { completion(image) }
+                let image = data.flatMap { Self.downsample(data: $0, maxPixel: maxPixel) }
+                if let image, let data {
+                    self.cache.setObject(image, forKey: url as NSURL, cost: Self.imageCost(image))
+                    try? data.write(to: diskFile, options: .atomic)
+                }
+                self.finishRemote(url, image: image)
             }.resume()
         }
     }
@@ -142,6 +180,16 @@ final class ThumbnailCache {
     private static func downsample(url: URL, maxPixel: CGFloat) -> NSImage? {
         let srcOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let src = CGImageSourceCreateWithURL(url as CFURL, srcOptions) else { return nil }
+        return downsample(source: src, maxPixel: maxPixel)
+    }
+
+    private static func downsample(data: Data, maxPixel: CGFloat) -> NSImage? {
+        let srcOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let src = CGImageSourceCreateWithData(data as CFData, srcOptions) else { return nil }
+        return downsample(source: src, maxPixel: maxPixel)
+    }
+
+    private static func downsample(source src: CGImageSource, maxPixel: CGFloat) -> NSImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,

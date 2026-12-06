@@ -504,9 +504,14 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
                 mono.append((l + r) * 0.5); i += chInBuf
             }
         }
-        if sampleLogCount < 3 {
+        let shouldLogSample = lock.withLock { () -> Bool in
+            guard sampleLogCount < 3 else { return false }
+            sampleLogCount += 1
+            return true
+        }
+        if shouldLogSample {
             let peak = mono.map { abs($0) }.max() ?? 0
-            Log.write("AudioCapture(tap): got \(mono.count) samples, peak=\(peak)"); sampleLogCount += 1
+            Log.write("AudioCapture(tap): got \(mono.count) samples, peak=\(peak)")
         }
         if !mono.isEmpty { process(mono) }
     }
@@ -531,7 +536,14 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     private func setupStream() async {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            guard let display = content.displays.first else { Log.write("AudioCapture: no display"); return }
+            guard let display = content.displays.first else {
+                lock.withLock {
+                    running = false
+                    setupInFlight = false
+                }
+                Log.write("AudioCapture: no display")
+                return
+            }
             // 用一个最小的内容过滤器(必须有,但我们只取音频)。
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let cfg = SCStreamConfiguration()
@@ -598,11 +610,12 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         let isRunning = running
         lastFrameCallback = now
         if recoveryCount != 0, streamStartedAt > 0, now - streamStartedAt > 20 { recoveryCount = 0 }
+        let shouldLogCallback = callbackLogCount < 6
+        if shouldLogCallback { callbackLogCount += 1 }
         lock.unlock()
         // 诊断:确认回调到底有没有被调用、收到什么类型(audio/screen)。前几次各记一条。
-        if callbackLogCount < 6 {
+        if shouldLogCallback {
             Log.write("AudioCapture: callback type=\(type == .audio ? "audio" : "screen") running=\(isRunning)")
-            callbackLogCount += 1
         }
         guard type == .audio, isRunning else { return }   // .screen 帧仅用于保活,丢弃
         // 审计修复(#4c):读 buffer 实际采样率(ASBD.mSampleRate)做频率映射。拿不到则维持上一次值(默认 44100)。
@@ -612,13 +625,22 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
             actualSampleRate = asbd.mSampleRate
         }
         guard let samples = Self.pcmFloats(from: sampleBuffer) else {
-            if sampleLogCount < 3 { Log.write("AudioCapture: pcmFloats nil"); sampleLogCount += 1 }
+            let shouldLogNil = lock.withLock { () -> Bool in
+                guard sampleLogCount < 3 else { return false }
+                sampleLogCount += 1
+                return true
+            }
+            if shouldLogNil { Log.write("AudioCapture: pcmFloats nil") }
             return
         }
-        if sampleLogCount < 3 {
+        let shouldLogSample = lock.withLock { () -> Bool in
+            guard sampleLogCount < 3 else { return false }
+            sampleLogCount += 1
+            return true
+        }
+        if shouldLogSample {
             let peak = samples.map { abs($0) }.max() ?? 0
             Log.write("AudioCapture: got \(samples.count) samples, peak=\(peak)")
-            sampleLogCount += 1
         }
         process(samples)
     }
@@ -744,15 +766,15 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
             // 但那改变了 0.35*log10(mag) 的绝对强度 → 用户反馈不对 → 撤回。强度尺度回到原始已验证良好状态。
             let mag = index < bins ? mags[index] : 0
 
-            var f1: Float = 0
-            if mag > 0 { f1 = 0.35 * log10(mag) }
-            // 频率倾斜(WE 写法,各 N 用各自 N-1):2 - e^((1 - band/(N-1)) - 0.5)。
+            // mag <= 1 时 log10(mag) <= 0;钳到非负避免负频谱传入 shader 导致 pow/可视化异常。
+            let f1: Float = mag > 1 ? max(0, 0.35 * log10(mag)) : 0
+            // 频率倾斜(WE 写法,各 N 用各自目标桶索引 idx/(N-1)):2 - e^((1 - idx/(N-1)) - 0.5)。
             dest64[band]        = min(1, f1 * (2 - exp((1 - Float(band) / 63) - 0.5)))
-            dest32[band >> 1]   = min(1, f1 * (2 - exp((1 - Float(band) / 31) - 0.5)))
-            dest16[band >> 2]   = min(1, f1 * (2 - exp((1 - Float(band) / 15) - 0.5)))
+            dest32[band >> 1]   = min(1, f1 * (2 - exp((1 - Float(band >> 1) / 31) - 0.5)))
+            dest16[band >> 2]   = min(1, f1 * (2 - exp((1 - Float(band >> 2) / 15) - 0.5)))
         }
         // 整体响度:64 段倾斜后的均值(已在 [0,1],不再 ×系数)。
-        let overall = min(1, dest64.reduce(0, +) / 64)
+        let overall = min(1, max(0, dest64.reduce(0, +) / 64))
 
         // WE 帧间平滑:movetowards(cur, target, 0.3)——线性逼近,每帧最多走 0.3(不是指数平滑)。
         // 注:WE 在 update() 每个渲染 tick 调用 movetowards、仅在新音频帧到时重算 target;我们的 process()
@@ -762,16 +784,16 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
         for i in 0..<32 { _bands32[i] = Self.movetowards(_bands32[i], dest32[i], 0.3) }
         for i in 0..<16 { _bands16[i] = Self.movetowards(_bands16[i], dest16[i], 0.3) }
         _level = Self.movetowards(_level, overall, 0.3)
+        specLogCounter += 1
+        let shouldLogSpec = (specLogCounter % 90 == 0)
         lock.unlock()
-        // 诊断:周期性记录频谱范围(验证真实音乐下是否出现【负】频谱 = oscilloscope powr(负)=NaN 根因)。
-        // 负频谱来自 f1=0.35*log10(mag),mag<1 时 f1<0(lwe 亦如此,不钳);已在 shader 消费端 max(0) 修。低频。
-        Self.specLogCounter += 1
-        if Self.specLogCounter % 90 == 0 {
+        // 诊断:周期性记录频谱范围(低频)。
+        if shouldLogSpec {
             let mn = dest32.min() ?? 0, mx = dest32.max() ?? 0, neg = dest32.filter { $0 < 0 }.count
             Log.write(String(format: "AUDIOSPEC dest32 min=%.3f max=%.3f neg=%d/32 level=%.3f", mn, mx, neg, overall))
         }
     }
-    private static var specLogCounter = 0
+    private var specLogCounter = 0
 
     /// WE 的线性逼近(PulseAudioPlaybackRecorder.cpp movetowards):每步最多移动 maxDelta,
     /// 距离 ≤ maxDelta 时直接落到 target。

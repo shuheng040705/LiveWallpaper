@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import CoreText
 import CoreGraphics
 import AppKit
@@ -68,7 +69,38 @@ struct TextLayerDesc {
 }
 
 enum TextLayerRenderer {
+    private static let ctFontKey = NSAttributedString.Key(kCTFontAttributeName as String)
+    private static let ctFgColorKey = NSAttributedString.Key(kCTForegroundColorAttributeName as String)
+    private static let ctParaStyleKey = NSAttributedString.Key(kCTParagraphStyleAttributeName as String)
+    private static let ctStrokeColorKey = NSAttributedString.Key(kCTStrokeColorAttributeName as String)
+    private static let ctStrokeWidthKey = NSAttributedString.Key(kCTStrokeWidthAttributeName as String)
+
+    private static let formatterLock = NSLock()
+    private static var cachedFormatters: [String: DateFormatter] = [:]
+
+    private static func formatDate(_ date: Date, format: String, localeIdentifier: String? = nil) -> String {
+        let key = "\(localeIdentifier ?? "")|\(format)"
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        let formatter: DateFormatter
+        if let existing = cachedFormatters[key] {
+            formatter = existing
+        } else {
+            let created = DateFormatter()
+            created.timeZone = .autoupdatingCurrent
+            if let localeIdentifier {
+                created.locale = Locale(identifier: localeIdentifier)
+            }
+            created.dateFormat = format
+            cachedFormatters[key] = created
+            formatter = created
+        }
+        return formatter.string(from: date)
+    }
+
     /// 渲染当前文本到 RGBA8 像素。返回 (pixels, w, h)。
+    /// 全程使用线程安全的 CoreText/CoreGraphics 直接绘制进离屏 CGContext(不触碰 NSGraphicsContext.current/AppKit 绘制栈,
+    /// 后台渲染线程调用零竞争、无主线程 sync 死锁风险)。
     /// 审计修复(#1):新增可选 simTime(引擎累计 sim 时间,秒),透传给脚本驱动的 currentString,
     ///   让脚本图层动画与引擎 sim-time 同步;默认 nil 时脚本回退墙钟(旧行为)。
     static func render(_ desc: TextLayerDesc, simTime: Double? = nil) -> (pixels: [UInt8], width: Int, height: Int)? {
@@ -76,39 +108,48 @@ enum TextLayerRenderer {
         guard !str.isEmpty else { return nil }
 
         let noStroke = WPEnv.vars["WP_NO_TEXT_STROKE"] != nil
-        let nsColor = NSColor(srgbRed: CGFloat(desc.color.x), green: CGFloat(desc.color.y),
+        let fgColor = CGColor(srgbRed: CGFloat(desc.color.x), green: CGFloat(desc.color.y),
                               blue: CGFloat(desc.color.z), alpha: 1)
         // 字重/斜体(R15):resolveFont 取到的体若与字体名暗示的粗/斜不符(取不到带 weight 变体、落了 regular),
-        //   用 NSFontManager trait 合成兜底;已正确加载的粗/斜体不受影响(它们本身就有 trait)。WP_NO_TEXT_STROKE 关闭。
+        //   用线程安全的 CoreText trait 合成兜底;已正确加载的粗/斜体不受影响(它们本身就有 trait)。WP_NO_TEXT_STROKE 关闭。
         let font = noStroke
             ? resolveFont(desc.fontName, size: desc.pointSize)
             : styledFont(resolveFont(desc.fontName, size: desc.pointSize),
                          wantsBold: desc.wantsBold, wantsItalic: desc.wantsItalic)
-        let para = NSMutableParagraphStyle()
-        para.alignment = desc.align == "left" ? .left : (desc.align == "right" ? .right : .center)
-        // 折行:WE 文本框有显式宽度时,长文本应按框宽 word-wrap(超宽换行),而不是无限单行被
-        //   下游按盒子缩放压扁。para.lineBreakMode = .byWordWrapping 让 CoreText 按 boundingRect
-        //   的宽度上限折行。
-        para.lineBreakMode = .byWordWrapping
+        var ctAlign: CTTextAlignment = desc.align == "left" ? .left : (desc.align == "right" ? .right : .center)
+        var ctLineBreak: CTLineBreakMode = .byWordWrapping
+        let para: CTParagraphStyle = withUnsafeBytes(of: &ctAlign) { alignPtr in
+            withUnsafeBytes(of: &ctLineBreak) { lbPtr in
+                var settings = [
+                    CTParagraphStyleSetting(spec: .alignment,
+                                            valueSize: MemoryLayout<CTTextAlignment>.size,
+                                            value: alignPtr.baseAddress!),
+                    CTParagraphStyleSetting(spec: .lineBreakMode,
+                                            valueSize: MemoryLayout<CTLineBreakMode>.size,
+                                            value: lbPtr.baseAddress!)
+                ]
+                return CTParagraphStyleCreate(&settings, settings.count)
+            }
+        }
 
-        var attrs: [NSAttributedString.Key: Any] = [
-            .font: font, .foregroundColor: nsColor, .paragraphStyle: para
+        let attrs: [NSAttributedString.Key: Any] = [
+            Self.ctFontKey: font as CTFont,
+            Self.ctFgColorKey: fgColor,
+            Self.ctParaStyleKey: para
         ]
 
-        // 投影(R15):WE `castshadow:true` → CoreText NSShadow 软投影。pkg 不带投影色/偏移/模糊 →
+        // 投影(R15):WE `castshadow:true` → CGContext.setShadow 软投影。pkg 不带投影色/偏移/模糊 →
         //   用 parseTextLayer 算好的 WE 默认软黑投影参数(见 TextLayerDesc 注释里实据)。
-        //   翻转坐标系(下方 scaleBy(1,-1))内 y 向下,故 shadowOffset.height 取 +offy 即屏上向下投影。
         //   严格按 pkg:castShadow=false(全库恒此值)时不加 → 普通文字零变化。WP_NO_TEXT_STROKE 关闭。
         var extraPad: CGFloat = 0
+        let shadowCGColor: CGColor?
         if desc.castShadow && !noStroke {
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor(srgbRed: CGFloat(desc.shadowColor.x), green: CGFloat(desc.shadowColor.y),
-                                         blue: CGFloat(desc.shadowColor.z), alpha: 1)
-            shadow.shadowOffset = NSSize(width: CGFloat(desc.shadowOffsetPx.x), height: CGFloat(desc.shadowOffsetPx.y))
-            shadow.shadowBlurRadius = desc.shadowBlurPx
-            attrs[.shadow] = shadow
+            shadowCGColor = CGColor(srgbRed: CGFloat(desc.shadowColor.x), green: CGFloat(desc.shadowColor.y),
+                                    blue: CGFloat(desc.shadowColor.z), alpha: 1)
             // 投影会越出字形外接框 → 纹理须留够边距容下「偏移 + 模糊」,否则投影被裁。
             extraPad = max(abs(CGFloat(desc.shadowOffsetPx.x)), abs(CGFloat(desc.shadowOffsetPx.y))) + desc.shadowBlurPx * 2
+        } else {
+            shadowCGColor = nil
         }
 
         // 符号字形回退 + 加粗(月相 ☽/☾ 等):WE 在 Windows(CrossOver)用 Arial 渲符号——但实测 Windows Arial.TTF
@@ -122,31 +163,21 @@ enum TextLayerRenderer {
             ? NSAttributedString(string: str, attributes: attrs)
             : Self.makeAttributed(str, baseAttrs: attrs, baseFont: font, pointSize: desc.pointSize)
 
-        // 折行宽度上限:优先用 WE 文本框的显式宽度 boxSizePx.x(画布单位)。注意 boxSizePx 未乘 scale,
-        //   而这里的纹理按 pointSize 的自然像素绘制——两者单位不同(框是画布单位,纹理是字号像素)。
-        //   直接拿 boxSizePx.x 作像素宽上限是「合理默认」近似:让超过该宽度的文本折行,避免极端压扁;
-        //   纹理产出后下游再按盒子缩放。要做到与 WE 完全一致的换行点,需 SceneModel 提供「框宽对应的字号像素宽」
-        //   (即把 boxSizePx 与最终屏上 scale 一起传进来);当前仅有未缩放 boxSizePx,故只能这样近似。
-        // 折行宽度上限:**默认不折行**(单行,超宽则溢出框 —— 这是 lwe/WE 的真实行为:文本框 size 只作
-        //   对齐/参考,limitwidth 没开时长文本溢出而非换行)。之前按 box.x 折行是我方自创,且 box.x 是画布单位、
-        //   纹理是 renderPt 字号像素,单位错配 → 把本该一行的日期(框 1679 但 128 字号下宽 ~2000px)折成两行。
-        //   `\n` 字面换行仍保留(byWordWrapping 不影响显式换行)。极宽单行不会让 boundingRect 膨胀(单行无指数爆炸)。
-        //   ⭐2026-07-27 补齐:WE 的 limitwidth=true 时按 maxwidth 折行、limitrows=true 时截到 maxrows
-        //   (limituseellipsis 则加省略号)。这三个字段此前根本没解析,折行宽度写死 100000 = 永不折行。
-        //   单位说明:maxwidth 与 pointsize 同在 WE 的文本栅格化像素空间(实测吻合:白影轻扬 id 4385
-        //   maxwidth 1242.6 / size.x 1238),而本函数正是按 desc.pointSize 的自然像素绘制 → 可直接用。
-        //   但我们为求清晰会把字号放大到 renderPt(desc.pointSize),故 maxwidth 要按同一比例放大,
-        //   否则折行点会偏早(字变大了、可用宽度没变)。
         let ptScale = desc.srcPointSize > 0 ? desc.pointSize / desc.srcPointSize : 1
         let maxWidth: CGFloat = desc.limitWidth ? max(1, desc.maxWidth * ptScale) : 100000
         if desc.limitRows, desc.maxRows > 0 {
             attr = Self.truncate(attr, toRows: desc.maxRows, width: maxWidth, ellipsis: desc.useEllipsis)
         }
-        let bounds = attr.boundingRect(with: CGSize(width: maxWidth, height: 100000),
-                                       options: [.usesLineFragmentOrigin, .usesFontLeading])
+        let framesetter = CTFramesetterCreateWithAttributedString(attr)
+        let bounds = CTFramesetterSuggestFrameSizeWithConstraints(
+            framesetter, CFRange(location: 0, length: 0), nil,
+            CGSize(width: maxWidth, height: 100000), nil)
+        guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 else { return nil }
+        let frameW = ceil(bounds.width) + 1
+        let frameH = ceil(bounds.height) + 1
         // 留点边距,避免抗锯齿边缘被裁;有投影(castshadow)时再加 extraPad 容下偏移+模糊(R15)。
         let pad: CGFloat = desc.pointSize * 0.3 + extraPad
-        let w = Int(ceil(bounds.width + pad * 2)), h = Int(ceil(bounds.height + pad * 2))
+        let w = Int(ceil(frameW + pad * 2)), h = Int(ceil(frameH + pad * 2))
         guard w > 0, h > 0, w < 8192, h < 2048 else { return nil }
 
         var px = [UInt8](repeating: 0, count: w * h * 4)
@@ -154,19 +185,17 @@ enum TextLayerRenderer {
         let info = CGImageAlphaInfo.premultipliedLast.rawValue
         guard let ctx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8,
                                   bytesPerRow: w * 4, space: cs, bitmapInfo: info) else { return nil }
-        // 审计修复(#2):多行文本(如 "GOOD\nMORNING")在 flipped:false 的 CGContext 里用
-        //   attr.draw(with:) 会上下颠倒(行序反转、且可能裁切)。改为翻转坐标系绘制:
-        //   先把 CGContext 原点移到顶部再 scale(1,-1),让 y 向下增长,文本从上到下正确排版。
-        //   单行(时钟)时高度只有一行,翻转后基线位置一致,外观不变。
+        // CoreText 在未翻转 CGContext(原点左下、y 向上)中默认从矩形顶部向下正确排版多行文本,无需翻转/NSGraphicsContext。
         ctx.saveGState()
-        ctx.translateBy(x: 0, y: CGFloat(h))
-        ctx.scaleBy(x: 1, y: -1)
-        let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = nsCtx
-        attr.draw(with: CGRect(x: pad, y: pad, width: bounds.width, height: bounds.height),
-                  options: [.usesLineFragmentOrigin, .usesFontLeading])
-        NSGraphicsContext.restoreGraphicsState()
+        ctx.textMatrix = .identity
+        if let shadowCGColor {
+            ctx.setShadow(offset: CGSize(width: CGFloat(desc.shadowOffsetPx.x),
+                                         height: -CGFloat(desc.shadowOffsetPx.y)),
+                          blur: desc.shadowBlurPx, color: shadowCGColor)
+        }
+        let framePath = CGPath(rect: CGRect(x: pad, y: pad, width: frameW, height: frameH), transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), framePath, nil)
+        CTFrameDraw(frame, ctx)
         ctx.restoreGState()
 
         // CGContext 产出的是 premultiplied alpha;场景 shader 按 straight alpha 采样混合,
@@ -263,17 +292,11 @@ enum TextLayerRenderer {
         case .staticText(let s): return s
         case .clock: return fallbackClock(desc)
         case .seconds:
-            let f = DateFormatter(); f.dateFormat = "ss"
-            return f.string(from: Date())
+            return formatDate(Date(), format: "ss")
         case .date:
-            let f = DateFormatter()
-            f.dateFormat = "MM / dd"
-            return f.string(from: Date())
+            return formatDate(Date(), format: "MM / dd")
         case .dayOfWeek:
-            let f = DateFormatter()
-            f.locale = Locale(identifier: "en_US")
-            f.dateFormat = "EEE"
-            return f.string(from: Date()).uppercased()
+            return formatDate(Date(), format: "EEE", localeIdentifier: "en_US").uppercased()
         case .greeting:
             // 铁律:不伪造内容。WE 的问候语由该层的 JS 脚本计算(本地化/自定义文案),不在 pkg 里写死。
             // 脚本能跑时 kind=.script 走真脚本;跑不了就不该凭空造 "GOOD MORNING"(英文、固定阈值=伪造)。
@@ -316,16 +339,14 @@ enum TextLayerRenderer {
     }
 
     private static func fallbackClock(_ desc: TextLayerDesc) -> String {
-        let f = DateFormatter()
-        f.dateFormat = desc.use12h ? "h:mm" : "HH:mm"
-        return f.string(from: Date())
+        formatDate(Date(), format: desc.use12h ? "h:mm" : "HH:mm")
     }
 
     // MARK: - 符号字形回退
 
     /// 含 ☽/☾ 等符号字形且较饱满的回退体(macOS 自带)。优先 Arial Unicode MS(Arial 家族、月牙粗亮),
     /// 退 STIXGeneral / Apple Symbols。缓存命中名,避免每帧 NSFont(name:) 查找。
-    private static var _symbolFallbackName: String? = {
+    private static let _symbolFallbackName: String? = {
         for n in ["Arial Unicode MS", "ArialUnicodeMS", "STIXGeneral-Regular", "STIXGeneral", "Apple Symbols", "AppleSymbols"] {
             if let f = NSFont(name: n, size: 12), (f as CTFont).hasGlyph(for: "\u{263E}") { return f.fontName }
         }
@@ -360,9 +381,9 @@ enum TextLayerRenderer {
             }
             if needSym {
                 var a = baseAttrs
-                a[.font] = symFont
-                a[.strokeColor] = a[.foregroundColor]
-                a[.strokeWidth] = -strokePct
+                a[Self.ctFontKey] = symFont as CTFont
+                a[Self.ctStrokeColorKey] = a[Self.ctFgColorKey]
+                a[Self.ctStrokeWidthKey] = -strokePct
                 out.append(NSAttributedString(string: s, attributes: a))
             } else {
                 out.append(NSAttributedString(string: s, attributes: baseAttrs))
@@ -379,16 +400,25 @@ enum TextLayerRenderer {
     /// 已带对应 trait 的体不会被二次加粗/加斜(convert 幂等)。无 wants 时直接返回 base → 普通文字零变化。
     static func styledFont(_ base: NSFont, wantsBold: Bool, wantsItalic: Bool) -> NSFont {
         guard wantsBold || wantsItalic else { return base }
-        let mgr = NSFontManager.shared
-        var f = base
-        let cur = mgr.traits(of: f)
-        if wantsBold && !cur.contains(.boldFontMask) {
-            f = mgr.convert(f, toHaveTrait: .boldFontMask)
+        let ctBase = base as CTFont
+        let cur = CTFontGetSymbolicTraits(ctBase)
+        var add: CTFontSymbolicTraits = []
+        if wantsBold && !cur.contains(.boldTrait) { add.insert(.boldTrait) }
+        if wantsItalic && !cur.contains(.italicTrait) { add.insert(.italicTrait) }
+        guard !add.isEmpty else { return base }
+        if let converted = CTFontCreateCopyWithSymbolicTraits(ctBase, 0, nil, add, add) {
+            return converted as NSFont
         }
-        if wantsItalic && !cur.contains(.italicFontMask) {
-            f = mgr.convert(f, toHaveTrait: .italicFontMask)
+        var f = ctBase
+        if add.contains(.boldTrait),
+           let b = CTFontCreateCopyWithSymbolicTraits(f, 0, nil, .boldTrait, .boldTrait) {
+            f = b
         }
-        return f
+        if add.contains(.italicTrait),
+           let it = CTFontCreateCopyWithSymbolicTraits(f, 0, nil, .italicTrait, .italicTrait) {
+            f = it
+        }
+        return f as NSFont
     }
 
     // MARK: - 字体解析
@@ -460,13 +490,38 @@ enum TextLayerRenderer {
 /// 这里从 SceneSource 取字体字节,用 CoreText 注册,返回可供 NSFont(name:) 用的 PostScript 名。
 final class FontRegistry {
     static let shared = FontRegistry()
-    private var cache: [String: String?] = [:]   // 字体路径 → 已注册 PostScript 名(nil=失败,避免重试)
+    /// 按 `scope|path` 缓存已成功注册的 PostScript 名(绝不全局缓存 nil,避免跨壁纸污染)。
+    private var cache: [String: String] = [:]
+    /// 按字体内容 SHA256 缓存 PostScript 名,相同字节跨壁纸直接复用,不同字节绝不串用。
+    private var registeredByHash: [String: String] = [:]
     private let lock = NSLock()
 
-    /// 注册并解析字体路径,返回 PostScript 名(已缓存则直接返回)。线程安全。
-    func register(path: String, source: SceneSource) -> String? {
-        lock.lock(); defer { lock.unlock() }
-        if let cached = cache[path] { return cached }
+    private static func sourceScope(for source: SceneSource, explicitScope: String?) -> String {
+        if let explicitScope, !explicitScope.isEmpty { return explicitScope }
+        if let folder = source as? FolderSceneSource {
+            return "folder:\(folder.root.standardizedFileURL.path)"
+        }
+        if let pkg = source as? PackageSceneSource {
+            return "pkg:\(pkg.pkgURL.standardizedFileURL.path)"
+        }
+        return "obj:\(ObjectIdentifier(source).hashValue)"
+    }
+
+    private static func contentHash(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return "\(data.count):" + digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 注册并解析字体路径,返回 PostScript 名(已缓存则直接返回)。线程安全且按壁纸源隔离。
+    func register(path: String, source: SceneSource, scope: String? = nil) -> String? {
+        let key = "\(Self.sourceScope(for: source, explicitScope: scope))|\(path)"
+        lock.lock()
+        if let cached = cache[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
         // 字体几乎都在 WE 本体 assets/fonts/(不在壁纸 pkg)。先试壁纸源,再回退内置 assets。
         var data = source.data(for: path)
         if data == nil {
@@ -474,19 +529,39 @@ final class FontRegistry {
             data = source.data(for: "fonts/\(base)") ?? source.data(for: base)
                 ?? BuiltinAssets.shared.fontData(forReference: path)
         }
-        guard let d = data,
-              let provider = CGDataProvider(data: d as CFData),
+        guard let d = data else {
+            Log.write("FontRegistry: cannot load font \(path)")
+            return nil
+        }
+
+        let hash = Self.contentHash(d)
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = cache[key] { return cached }
+        if let byHash = registeredByHash[hash] {
+            if cache.count > 256 { cache.removeAll() }
+            cache[key] = byHash
+            return byHash
+        }
+
+        guard let provider = CGDataProvider(data: d as CFData),
               let cgFont = CGFont(provider) else {
             Log.write("FontRegistry: cannot load font \(path)")
-            cache[path] = nil as String?; return nil
+            return nil
         }
         var err: Unmanaged<CFError>?
         // 注册失败通常是「已注册过」(多壁纸/重载共享同名字体),不致命——仍取 PostScript 名。
         _ = CTFontManagerRegisterGraphicsFont(cgFont, &err)
         err?.release()
-        let ps = cgFont.postScriptName as String?
-        cache[path] = ps
-        Log.write("FontRegistry: registered \(path) → \(ps ?? "nil")")
+        guard let ps = cgFont.postScriptName as String?, !ps.isEmpty else {
+            Log.write("FontRegistry: registered \(path) → nil")
+            return nil
+        }
+        if cache.count > 256 { cache.removeAll() }
+        if registeredByHash.count > 256 { registeredByHash.removeAll() }
+        cache[key] = ps
+        registeredByHash[hash] = ps
+        Log.write("FontRegistry: registered \(path) → \(ps)")
         return ps
     }
 }

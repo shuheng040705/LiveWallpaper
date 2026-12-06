@@ -52,7 +52,7 @@ enum WorkshopAcquisition {
         }
     }
 
-    private static func subscribeThenRelease(id: String) {
+    private static func subscribeThenRelease(id: String, authorizedOnce: Bool = false) {
         SteamSubscription.subscribe(id: id) { outcome in
             switch outcome {
             case .success:
@@ -64,10 +64,19 @@ enum WorkshopAcquisition {
                     )
                 }
             case .authenticationRequired:
+                guard !authorizedOnce else {
+                    Log.write("WorkshopAcquisition \(id): Steam 网页授权后仍未生效，回退 SteamCMD")
+                    WorkshopDownloader.shared.beginReservedDownload(
+                        id: id,
+                        preferSteamClient: false,
+                        expectedSteamID64: nil
+                    )
+                    return
+                }
                 SteamWebSession.shared.clearAuthenticationCookies {
                     SteamWebLoginWindowController.shared.authorize(workshopID: id) { authorized in
                         if authorized {
-                            subscribeThenRelease(id: id)
+                            subscribeThenRelease(id: id, authorizedOnce: true)
                         } else {
                             Log.write("WorkshopAcquisition \(id): 用户取消 Steam 网页授权，回退 SteamCMD")
                             WorkshopDownloader.shared.beginReservedDownload(
@@ -91,15 +100,19 @@ enum WorkshopAcquisition {
     }
 
     /// SteamCMD 路线不依赖网页 Cookie；订阅失败不能让已经开始的本地下载倒退。
-    private static func subscribeBestEffort(id: String) {
+    private static func subscribeBestEffort(id: String, authorizedOnce: Bool = false) {
         SteamSubscription.subscribe(id: id) { outcome in
             switch outcome {
             case .success:
                 Log.write("WorkshopAcquisition \(id): 已同步 Steam 订阅")
             case .authenticationRequired:
+                guard !authorizedOnce else {
+                    Log.write("WorkshopAcquisition \(id): Steam 网页授权后仍未生效，保留本地下载")
+                    return
+                }
                 SteamWebSession.shared.clearAuthenticationCookies {
                     SteamWebLoginWindowController.shared.authorize(workshopID: id) { authorized in
-                        if authorized { subscribeBestEffort(id: id) }
+                        if authorized { subscribeBestEffort(id: id, authorizedOnce: true) }
                     }
                 }
             case .failure(let message):

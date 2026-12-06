@@ -16,6 +16,8 @@ final class VideoTexture {
     private let device: MTLDevice
 
     private var lastTexture: MTLTexture       // 至少有首帧静态兜底
+    private var lastRetention: (CVMetalTexture, CVPixelBuffer)? = nil   // 持有 lastTexture 底层 IOSurface 的父对象
+    private var isPaused = false
     let width: Int
     let height: Int
 
@@ -53,13 +55,19 @@ final class VideoTexture {
         p.isMuted = true                  // 壁纸静音
         p.actionAtItemEnd = .none
         player = p
-        loopObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak p] _ in
-            p?.seek(to: .zero); p?.play()
-        }
 
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
         if textureCache == nil { Log.write("VideoTexture: CVMetalTextureCache create failed"); return nil }
+
+        loopObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.avLock.lock()
+            let shouldPlay = !self.isPaused
+            self.player.seek(to: .zero)
+            if shouldPlay { self.player.play() }
+            self.avLock.unlock()
+        }
 
         p.play()
         Log.write("VideoTexture: playing \(width)x\(height) (\(data.count) bytes)")
@@ -68,11 +76,14 @@ final class VideoTexture {
     private let tmpURL: URL
 
     deinit {
+        if let ob = loopObserver { NotificationCenter.default.removeObserver(ob) }
         // 审计修复 #2:清理也走同一锁,与可能在途的 currentTexture 互斥。
         avLock.lock()
+        isPaused = true
         player.pause()
+        pending.removeAll()
+        lastRetention = nil
         avLock.unlock()
-        if let ob = loopObserver { NotificationCenter.default.removeObserver(ob) }
         try? FileManager.default.removeItem(at: tmpURL)
     }
 
@@ -105,20 +116,27 @@ final class VideoTexture {
               let tex = CVMetalTextureGetTexture(cvTex) else {
             return lastTexture
         }
-        pending.append((cvTex, pb))
+        let retention = (cvTex, pb)
+        pending.append(retention)
         if pending.count > 4 { pending.removeFirst() }   // 兜底:attach 没被调到时不无限涨
+        lastRetention = retention
         lastTexture = tex
         return tex
     }
 
     /// 把本帧产出的视频缓冲挂到命令缓冲的完成回调,GPU 读完才释放(消除撕裂)。
+    /// 即使本帧无新 pixelBuffer(复用了 lastTexture),也要保留 lastRetention 直到本帧命令缓冲完成,
+    /// 防止前一个命令缓冲完成后 AVFoundation 提前回收 IOSurface 并在 GPU 仍采样 lastTexture 时覆写。
     /// 渲染引擎在 commit 前对每个视频图层调用。
     func attachRetention(to cmd: MTLCommandBuffer) {
-        // 与 currentTexture() 对 pending 的 append 使用同一把锁。只在锁内完成原子「交换」,
+        // 与 currentTexture() 对 pending/lastRetention 的读写使用同一把锁。只在锁内完成原子「交换」,
         // completion handler 的注册放在锁外,避免 Metal 驱动调用进入锁区。
         avLock.lock()
-        let hold = pending
+        var hold = pending
         pending.removeAll(keepingCapacity: true)
+        if hold.isEmpty, let current = lastRetention {
+            hold.append(current)
+        }
         avLock.unlock()
         guard !hold.isEmpty else { return }
         cmd.addCompletedHandler { _ in _ = hold }   // 闭包持有到 GPU 完成,之后释放
@@ -126,6 +144,6 @@ final class VideoTexture {
 
     /// 暂停/恢复(省电)。
     // 审计修复 #2:主线程调用,与后台 currentTexture 共用 player/output → 持锁。
-    func pause() { avLock.lock(); player.pause(); avLock.unlock() }
-    func resume() { avLock.lock(); player.play(); avLock.unlock() }
+    func pause() { avLock.lock(); isPaused = true; player.pause(); avLock.unlock() }
+    func resume() { avLock.lock(); isPaused = false; player.play(); avLock.unlock() }
 }

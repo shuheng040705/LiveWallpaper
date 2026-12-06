@@ -149,7 +149,7 @@ enum TexDecoder {
     /// cropoffset 是编辑器残留元数据,套用会让本已正确的裸 origin 散开,**不应用**。
     /// 头布局与 decodeFirstMipWithFlags:160-167 一致(2 个 C 串 magic + format,flags,texW,texH,imgW,imgH,unk)。
     static func headerWH(_ blob: Data) -> (texW: Int, texH: Int, imgW: Int, imgH: Int)? {
-        let bytes = [UInt8](blob)
+        let bytes = [UInt8](blob.prefix(512))
         var p = 0
         func readCString() -> String? {
             guard let nul = bytes[p...].firstIndex(of: 0) else { return nil }
@@ -175,7 +175,7 @@ enum TexDecoder {
     /// 用途:上层结合**实际上传的 GPU 纹理尺寸**生成 g_TextureNResolution。freeimage 经 ImageIO/Metal
     /// 解码后通常已去掉 POT padding，不能只凭头部容器尺寸谎报 xy，否则 shader 会重复裁剪 UV。
     static func headerInfo(_ blob: Data) -> (texW: Int, texH: Int, imgW: Int, imgH: Int, freeImage: Bool)? {
-        let bytes = [UInt8](blob)
+        let bytes = [UInt8](blob.prefix(512))
         var p = 0
         func readCString() -> String? {
             guard let nul = bytes[p...].firstIndex(of: 0) else { return nil }
@@ -330,14 +330,18 @@ enum TexDecoder {
             //   w=h=0x7FFFFFFF 时,下游多处 `raw.count >= w*h*4`(以及 px*3 / px*6 / px*8)会**先算乘积
             //   再比较** → 乘积溢出 Int64 → Swift 算术溢出 trap → 整个 app 直接崩(DoS)。
             //   上界取 16384(与 TEXB0004 分支、也与 Metal 单张纹理上限同量级),超限即判为损坏。
-            guard let szC = szCopt, szC > 0, p + szC <= bytes.count,
+            guard let szC = szCopt, szC > 0, szC <= bytes.count - p,
                   w > 0, h > 0, w <= Self.maxDimension, h <= Self.maxDimension else {
                 Log.write("  readMip GUARD-FAIL: w=\(w) h=\(h) comp=\(compression) szU=\(szU) szC=\(String(describing: szCopt)) p=\(p) total=\(bytes.count)")
                 return nil
             }
             // szU 同样要有上界:它只是文件里声明的「解压后大小」,恶意值(如 0x7FFFFFFF)会让
-            // decodeBlock 的 reserveCapacity 直接预分配 ~2GB。按 w×h×16(每像素最多 RGBA32F)封顶。
-            if szU > w * h * 16 { szU = w * h * 16 }
+            // decodeBlock 预分配/展开超大缓冲区。按 min(w×h×16, 256MB) 封顶。
+            let maxUncompressed = min(w * h * 16, 256 * 1024 * 1024)
+            if compression == 1 {
+                guard szU > 0 else { return nil }
+                if szU > maxUncompressed { szU = maxUncompressed }
+            }
             // 未压缩时 compressedSize 即字节长度(reference 注释:此变量实为 mip 字节数)。
             if compression == 0 { szU = szC }
             let mip = Array(bytes[p..<(p + szC)])
@@ -361,10 +365,7 @@ enum TexDecoder {
                 Log.write("  TexDecoder: readMip(mip0) nil (fmt=\(format) fif=\(freeImageType) ver=\(ver) img=\(imgW)x\(imgH))")
                 return nil
             }
-            // 跳过 image0 剩余 mip(更小的 mip 不需要,但要前进 cursor)。失败不致命:mip0 已拿到。
-            if mip0Count > 1 {
-                for _ in 1..<mip0Count { if readMip() == nil { break } }
-            }
+            // 仅需 mip0:后续逻辑不再读取 cursor `p`(spriteSheet 另从原始 Data 独立扫描),无需解压并丢弃剩余 mip。
 
             // === freeimage 容器:整块是编码图片(或视频)→ 交给上层解码器 ===
             // 对齐 reference CTexture.cpp:63-69(freeImageFormat != UNKNOWN → stbi_load_from_memory)。

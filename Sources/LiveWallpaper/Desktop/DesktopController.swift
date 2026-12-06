@@ -26,11 +26,19 @@ final class DesktopController {
     private var renderers: [(r: WallpaperRenderer, screenFrame: CGRect)] = []
     private(set) var current: WallpaperItem?
     private(set) var isPaused = false
+    private(set) var isPausedByUser = false
+    private var isPausedByPower = false
+    private var occludedScreenFrames: [CGRect] = []
     /// 审计修复(#6):屏幕参数变更防抖用的 pending work item。插拔屏/分辨率切换瞬间系统会连发多条
     ///   didChangeScreenParameters 通知,逐条全量 rebuild 既浪费又会黑闪多次;这里合并到 0.3s 后跑一次。
     private var screenChangeWork: DispatchWorkItem?
     /// 每次 apply/rebuild 递增。异步加载完成后据此判断本轮是否已被后续切换取代(过期回调不 start)。
     private var applyGeneration = 0
+
+    deinit {
+        screenChangeWork?.cancel()
+        NotificationCenter.default.removeObserver(self)
+    }
 
     func start() {
         refreshDesktopWindows()
@@ -51,7 +59,12 @@ final class DesktopController {
     }
 
     private var targetScreens: [NSScreen] {
-        if PreferencesStore.shared.mainScreenOnly, let main = NSScreen.main { return [main] }
+        if PreferencesStore.shared.mainScreenOnly {
+            if let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first {
+                return [primary]
+            }
+            return []
+        }
         return NSScreen.screens
     }
 
@@ -69,7 +82,9 @@ final class DesktopController {
         for (i, w) in windows.enumerated() {
             Log.write("  window[\(i)] level=\(w.level.rawValue) frame=\(NSStringFromRect(w.frame)) visible=\(w.isVisible)")
         }
-        if let current { apply(current) }
+        if let current {
+            applyItem(current, preserveUserPause: true, onLoaded: nil)
+        }
     }
 
     /// 应用一张壁纸到所有屏幕。
@@ -77,6 +92,11 @@ final class DesktopController {
     ///   加载改异步后,调用方不能再假定 apply 返回时场景已就绪(渲染缺口弹窗就依赖这个时序)。
     @discardableResult
     func apply(_ item: WallpaperItem, onLoaded: (() -> Void)? = nil) -> String? {
+        applyItem(item, preserveUserPause: false, onLoaded: onLoaded)
+    }
+
+    @discardableResult
+    private func applyItem(_ item: WallpaperItem, preserveUserPause: Bool, onLoaded: (() -> Void)?) -> String? {
         if let reason = item.playbackUnavailableReason { return reason }
         guard !windows.isEmpty else { return "目前没有可用的显示器。" }
         var replacements: [(DesktopWindow, WallpaperRenderer)] = []
@@ -92,7 +112,16 @@ final class DesktopController {
         renderers.removeAll()
         current = item
         PreferencesStore.shared.lastWallpaperID = item.id
-        isPaused = false
+        if preserveUserPause {
+            isPausedByPower = false
+            occludedScreenFrames = []
+            isPaused = isPausedByUser
+        } else {
+            isPausedByUser = false
+            isPausedByPower = false
+            occludedScreenFrames = []
+            isPaused = false
+        }
 
         Log.write("apply: \(item.title) [\(item.type.rawValue)] file=\(item.fileURL?.path ?? "nil") on \(windows.count) window(s)")
         // Count all screens before the first load: some renderers complete synchronously.
@@ -108,9 +137,9 @@ final class DesktopController {
             // ⚠ 用 generation 挡住过期回调:加载期间用户又切了壁纸的话,本轮 renderer 已被 stop(),
             //   此时不能再 start()(SceneRenderer.start 内也有 isStopped 守卫,这里是第二道)。
             let gen = applyGeneration
-            renderer.loadAsync(item) { [weak self, weak renderer] in
+            renderer.loadAsync(item) { [weak self, weak renderer, weak window] in
                 guard let self, self.applyGeneration == gen else { return }
-                if !window.isVisible { window.orderFrontRegardless() }
+                if let window, !window.isVisible { window.orderFrontRegardless() }
                 renderer?.start()
                 if self.isPaused { renderer?.pause() }
                 pending -= 1
@@ -127,6 +156,9 @@ final class DesktopController {
     /// 当前有几块屏在渲染(PowerManager 据此决定走按屏暂停还是整体暂停)。
     var screenCount: Int { renderers.count }
 
+    /// 当前受管渲染器对应的屏幕 frame 列表(AppKit 坐标)。
+    var managedScreenFrames: [CGRect] { renderers.map(\.screenFrame) }
+
     /// 当前壁纸的渲染缺口(供 UI 弹窗指明没能渲染成功的项)。
     func currentRenderGaps() -> [String] { renderers.first?.r.renderGaps ?? [] }
 
@@ -139,20 +171,47 @@ final class DesktopController {
             window.contentView?.subviews.forEach { $0.removeFromSuperview() }
         }
         current = nil
+        isPausedByUser = false
+        isPausedByPower = false
+        occludedScreenFrames = []
+        isPaused = false
     }
 
     func pause() {
+        isPausedByUser = true
         isPaused = true
         renderers.forEach { $0.r.pause() }
     }
 
     func resume() {
+        isPausedByUser = false
+        isPausedByPower = false
+        occludedScreenFrames = []
         isPaused = false
         renderers.forEach { $0.r.resume() }
     }
 
     func togglePause() {
         isPaused ? resume() : pause()
+    }
+
+    /// PowerManager 触发的全局暂停（睡眠/锁屏/单屏遮挡），不覆盖用户手动暂停状态。
+    func pauseForPower() {
+        isPausedByPower = true
+        isPaused = true
+        renderers.forEach { $0.r.pause() }
+    }
+
+    /// PowerManager 解除全局暂停；若用户已手动暂停则保持暂停。
+    func resumeFromPower() {
+        isPausedByPower = false
+        occludedScreenFrames = []
+        guard !isPausedByUser else {
+            isPaused = true
+            return
+        }
+        isPaused = false
+        renderers.forEach { $0.r.resume() }
     }
 
     /// 按屏应用遮挡暂停(审计 R21)。
@@ -165,22 +224,28 @@ final class DesktopController {
     ///   ⚠ 用近似匹配而非精确相等:两次 NSScreen 查询之间浮点值理论上相同,但拿浮点做 Set/== 判等
     ///   过于脆弱(缩放变更、坐标取整都可能差一点点),1pt 容差足够区分不同屏幕。
     func applyOcclusion(coveredScreenFrames: [CGRect]) {
+        occludedScreenFrames = coveredScreenFrames
+        guard !isPausedByUser && !isPausedByPower else {
+            isPaused = true
+            return
+        }
         func isCovered(_ f: CGRect) -> Bool {
             coveredScreenFrames.contains { c in
                 abs(c.origin.x - f.origin.x) <= 1 && abs(c.origin.y - f.origin.y) <= 1
                     && abs(c.width - f.width) <= 1 && abs(c.height - f.height) <= 1
             }
         }
-        var anyPaused = false
+        var pausedCount = 0
         for entry in renderers {
             if isCovered(entry.screenFrame) {
-                entry.r.pause(); anyPaused = true
+                entry.r.pause()
+                pausedCount += 1
             } else {
                 entry.r.resume()
             }
         }
         // isPaused 供 UI 显示「已暂停」:只要还有屏在渲染就不算整体暂停。
-        isPaused = anyPaused && coveredScreenFrames.count >= renderers.count
+        isPaused = !renderers.isEmpty && pausedCount == renderers.count
     }
 
     /// 切换静音并即时应用到正在播放的视频。

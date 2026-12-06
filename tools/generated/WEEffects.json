@@ -53629,7 +53629,7 @@
     "passes": [
      {
       "vert": {
-       "metal": "material__genericimage2__version-2__vert.metal",
+       "metal": "material__genericimage2__VERSION-2__vert.metal",
        "entry": "main0",
        "uniforms": [
         {
@@ -53652,7 +53652,7 @@
        "ubuf": 0
       },
       "frag": {
-       "metal": "material__genericimage2__version-2__frag.metal",
+       "metal": "material__genericimage2__VERSION-2__frag.metal",
        "entry": "main0",
        "uniforms": [
         {

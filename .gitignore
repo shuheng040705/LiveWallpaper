@@ -17,6 +17,11 @@ particle_preview.png
 dmg_stage/
 log.txt
 
+# Python 字节码 & 特效 manifest 备份(保持 tools/generated/ 自身受控)
+__pycache__/
+*.pyc
+tools/generated/backup/
+
 # 对话导出(本地保留、不入库)
 claude对话导出.json
 claude对话导出.md

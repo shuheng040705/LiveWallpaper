@@ -80,12 +80,28 @@ private final class LargeStackSerialExecutor {
     deinit { shutdown() }
 }
 
-/// CVDisplayLink 回调上下文:生命周期独立于 SceneRenderer 的堆盒子,内部 **weak** 持有 renderer。
-/// 显示链回调跑在 CoreVideo 私有线程,而 renderer 可能在 stop() 返回后立刻被释放;把 weak 引用放进
-/// 一个单独 retain 的盒子里,回调就永远只触碰活着的内存(renderer 没了 → owner 为 nil → 空跑)。
+/// CVDisplayLink 回调上下文:由 SceneRenderer 强持有，并在 CVDisplayLinkStop + 解绑回调后才释放。
+/// 内部使用轻量锁保护 weak owner，stop() 在停链前先 invalidate() 阻断新回调进入 renderer。
 private final class LinkContext {
-    weak var owner: SceneRenderer?
-    init(_ owner: SceneRenderer) { self.owner = owner }
+    private let lock = NSLock()
+    private weak var owner: SceneRenderer?
+
+    init(_ owner: SceneRenderer) {
+        self.owner = owner
+    }
+
+    func invalidate() {
+        lock.lock()
+        owner = nil
+        lock.unlock()
+    }
+
+    func currentOwner() -> SceneRenderer? {
+        lock.lock()
+        let current = owner
+        lock.unlock()
+        return current
+    }
 }
 
 /// Scene 壁纸渲染器:Metal 把 scene.pkg 图层合成到桌面窗口。
@@ -99,21 +115,25 @@ final class SceneRenderer: WallpaperRenderer {
     private(set) var desktopInput: WallpaperDesktopInput?
     private var cursorRevision = UUID() // Protected by renderLock
     private let engine: SceneRenderEngine?
-    private var loaded = false
+    /// 轻量叶锁：保护跨线程读写的状态标志（loaded / paused / isStopped / lastLinkTick）。
+    /// 严禁在持有 stateLock 时再获取 renderLock，避免任何锁顺序死锁。
+    private let stateLock = NSLock()
+    private var _loaded = false
+    private var _paused = false
+    private var _isStopped = false
+    private var _lastLinkTick: CFTimeInterval = 0
 
     private var displayLink: CVDisplayLink?
-    /// CVDisplayLink 回调上下文盒子(passRetained 的裸指针);stop() 里释放。见 startDisplayLink 的说明。
-    private var linkContext: UnsafeMutableRawPointer?
+    /// CVDisplayLink 回调上下文对象：由 SceneRenderer 强持有，仅在 CVDisplayLinkStop + 解绑回调 + displayLink 置 nil 后释放。
+    private var linkContext: LinkContext?
     private var startTime: CFTimeInterval = 0
     private var lastRenderTime: CFTimeInterval = 0   // 帧率上限节流:上次实际渲染时刻
-    private var paused = false
     private var frameCount = 0
     private var lastTickWall: CFTimeInterval = 0      // 卡顿诊断:上次 frameTick 回调墙钟
     private let stutterLog = true                     // 常开:仅 >0.3s 掉帧才写日志(正常播放零噪声),供诊断台前调度卡顿
     // 台前调度切换卡顿真因(诊断铁证 FRAMEGAP 1s paused=N link=run):macOS 在台前调度切换/过场时会节流
     //   (被遮挡/过场的)桌面壁纸窗口的 CVDisplayLink 回调(回调间隔可达 ~1s,而显示链仍 isRunning=true)。
     //   非我们暂停、非我们停链 → 暂停逻辑修不到。正解=备用计时器在显示链回调停滞时接管渲染,桥过卡顿。
-    private var lastLinkTick: CFTimeInterval = 0      // 仅 CVDisplayLink 回调更新(区别于 lastTickWall=任一驱动)
     private var stallTimer: DispatchSourceTimer?       // 备用渲染驱动:显示链被系统节流时接管
     /// CVDisplayLink 回调是 CoreVideo 的实时小栈线程，不适合直接跑 JavaScriptCore/Metal/AppKit。
     /// 所有帧工作投递到大栈串行线程；帧门(tickLock+tickInFlight)在投递前非阻塞抢占，上一帧尚未结束时直接丢帧，
@@ -151,8 +171,6 @@ final class SceneRenderer: WallpaperRenderer {
     private var lastStaleReclaimLog: CFTimeInterval = 0
     private var drawableMax = 3
     private var lastDrawableFailureLog: CFTimeInterval = 0
-    /// stop() 已调用。用于挡住异步加载完成后迟到的 start()(切壁纸期间实例已被拆除)。
-    private var isStopped = false
 
     // WE「属性」通用区·播放速度:按倍率累积 sim 时间,中途改速度也连续(直接缩放墙钟会跳变)。
     private var scaledSimTime: CFTimeInterval = 0
@@ -169,6 +187,46 @@ final class SceneRenderer: WallpaperRenderer {
     private var quartzMainDisplayHeight: CGFloat = 0
 
     init() { engine = SceneRenderEngine() }
+
+    deinit {
+        stop()
+    }
+
+    private func isLoadedSnapshot() -> Bool {
+        stateLock.lock(); let v = _loaded; stateLock.unlock(); return v
+    }
+    private func setLoaded(_ v: Bool) {
+        stateLock.lock(); _loaded = v; stateLock.unlock()
+    }
+    private func isPausedSnapshot() -> Bool {
+        stateLock.lock(); let v = _paused; stateLock.unlock(); return v
+    }
+    private func setPaused(_ v: Bool) {
+        stateLock.lock(); _paused = v; stateLock.unlock()
+    }
+    private func isStoppedSnapshot() -> Bool {
+        stateLock.lock(); let v = _isStopped; stateLock.unlock(); return v
+    }
+    private func markStopped() -> Bool {
+        stateLock.lock()
+        let already = _isStopped
+        _isStopped = true
+        _loaded = false
+        stateLock.unlock()
+        return already
+    }
+    private func lastLinkTickSnapshot() -> CFTimeInterval {
+        stateLock.lock(); let v = _lastLinkTick; stateLock.unlock(); return v
+    }
+    private func setLastLinkTick(_ v: CFTimeInterval) {
+        stateLock.lock(); _lastLinkTick = v; stateLock.unlock()
+    }
+    private func stateSnapshot() -> (loaded: Bool, paused: Bool, stopped: Bool, lastLinkTick: CFTimeInterval) {
+        stateLock.lock()
+        let s = (_loaded, _paused, _isStopped, _lastLinkTick)
+        stateLock.unlock()
+        return s
+    }
 
     private func captureMouseViewport(_ host: NSView) {
         let frame: CGRect
@@ -242,6 +300,7 @@ final class SceneRenderer: WallpaperRenderer {
         layer.frame = host.bounds
         captureMouseViewport(host)
         let scale = host.window?.backingScaleFactor ?? 2.0
+        layer.contentsScale = scale
         let ps = PreferencesStore.shared.presentScale
         // 缩放后向下取偶(避免奇数宽在最终 blit/采样出现半像素接缝);并保底 ≥2。
         let pw = max(2, (Int((host.bounds.width * scale * ps).rounded()) / 2) * 2)
@@ -277,10 +336,15 @@ final class SceneRenderer: WallpaperRenderer {
     private var loadedItem: WallpaperItem?
 
     /// 本次加载的渲染缺口(引擎收集:🔴覆盖问题/未转译特效/combo变体缺失)。供 UI 弹窗指明。
-    var renderGaps: [String] { engine?.renderGaps ?? [] }
+    var renderGaps: [String] {
+        renderLock.lock(); defer { renderLock.unlock() }
+        return engine?.renderGaps ?? []
+    }
 
     func load(_ item: WallpaperItem) {
+        renderLock.lock()
         loadedItem = item
+        renderLock.unlock()
         if !performLoad(item) { showFallback(item) }
     }
 
@@ -297,12 +361,14 @@ final class SceneRenderer: WallpaperRenderer {
     ///   ③ 8MB 大栈 —— JS 调用链需要,普通 GCD 线程的 512KB 不够。
     /// 完成后回主线程调 completion,调用方在那里 start()(CVDisplayLink/AppKit 必须主线程)。
     func loadAsync(_ item: WallpaperItem, completion: @escaping () -> Void) {
+        renderLock.lock()
         loadedItem = item
+        renderLock.unlock()
         let accepted = frameQueue.async { [weak self] in
             guard let self else { DispatchQueue.main.async { completion() }; return }
             let ok = self.performLoad(item)
             DispatchQueue.main.async {
-                if !ok { self.showFallback(item) }   // showFallback 用 AppKit,必须主线程
+                if !ok, !self.isStoppedSnapshot() { self.showFallback(item) }   // showFallback 用 AppKit,必须主线程
                 completion()
             }
         }
@@ -313,6 +379,7 @@ final class SceneRenderer: WallpaperRenderer {
     /// load 的实际工作体。**不碰 AppKit**,可在主线程或 frameQueue 上跑。
     /// - Returns: 是否加载成功(false → 调用方在主线程走 showFallback)。
     private func performLoad(_ item: WallpaperItem) -> Bool {
+        guard !isStoppedSnapshot() else { return false }
         guard let engine else { Log.write("SceneRenderer: no Metal device"); return false }
         guard let source = SceneSourceFactory.make(for: item),
               let doc = SceneDocument.build(from: source, item: item) else {
@@ -322,27 +389,40 @@ final class SceneRenderer: WallpaperRenderer {
         // 审计修复 #1:engine.load 会重建 layers/particleGroups,与后台 frameTick 竞争 → 持锁。
         //（在 frameQueue 上跑时本就互斥,持锁仍保留:同步 load 路径仍可能来自主线程。)
         renderLock.lock()
+        guard !isStoppedSnapshot() else {
+            renderLock.unlock()
+            return false
+        }
         // 先把当前壁纸的音频许可推入引擎，再解析场景。否则含音频条的场景会在 load 中先启动
         // 系统音频捕获，直到 load 完成后 applyGeneralProps 才关闭，启动 App 时仍会短暂占用媒体设备。
-        applyGeneralProps()
+        applyGeneralPropsLocked(for: item)
         engine.load(document: doc, source: source)
-        renderLock.unlock()
+        let layerCount = engine.layerCount
+        let has3D = engine.has3DScene
+        let isAnimated = engine.isAnimated
         // 3D 透视场景(太阳系/土星)走 3D 模型路径,故意清空 2D layers——此时 layerCount=0 但**不是**加载失败,
         // 有 3D 模型即成功。漏掉 has3DScene 会把 3D 场景误判为空、回退到静态预览图(土星显示成 2D 照片的真因)。
-        if engine.layerCount == 0 && !engine.has3DScene {
+        let hasContent = layerCount > 0 || has3D
+        let stillActive = !isStoppedSnapshot()
+        if hasContent && stillActive {
+            setLoaded(true)
+            applyGeneralPropsLocked(for: item)
+            if isPausedSnapshot() { engine.pauseVideos() }
+        }
+        renderLock.unlock()
+        if !stillActive { return false }
+        if !hasContent {
             Log.write("SceneRenderer: 0 layers decoded for \(item.id) → preview fallback")
             return false
         }
-        loaded = true
-        applyGeneralProps()
-        Log.write("SceneRenderer: \(item.title) → \(engine.layerCount) gpu layers, 3D=\(engine.has3DScene), animated=\(engine.isAnimated)")
+        Log.write("SceneRenderer: \(item.title) → \(layerCount) gpu layers, 3D=\(has3D), animated=\(isAnimated)")
         return true
     }
 
-    /// 把 WE「属性」通用区(音频监听/翻转/图片筛选器/音量)推入引擎。load/reloadInPlace 与属性改动后调用。
+    /// 把 WE「属性」通用区(音频监听/翻转/图片筛选器/音量)推入引擎。调用方必须已持有 renderLock。
     /// 播放速度在 frameTick 里按倍率累积 sim 时间(不在此推)。默认值 = 现状,零回归。
-    private func applyGeneralProps() {
-        guard let engine, let item = loadedItem else { return }
+    private func applyGeneralPropsLocked(for item: WallpaperItem) {
+        guard let engine else { return }
         let g = GeneralWallpaperSettings.shared
         engine.setGeneralProps(audioListen: g.audioListen(item.id),
                                flip: g.flip(item.id),
@@ -357,24 +437,53 @@ final class SceneRenderer: WallpaperRenderer {
     }
 
     /// 就地重载场景文档(属性改动后),**不重建 Metal 层** → 无黑屏。
-    /// 只重新解析 SceneDocument 并换进引擎。换文档期间短暂置 paused,
-    /// 避免显示链后台线程正读 engine.layers 时主线程改写(数据竞争)。
+    /// 投递到 frameQueue（大栈串行线程）重建 SceneDocument 与 engine，避免阻塞主线程或跨线程创建 JSContext；
+    /// 完成后回到主线程同步输入路由并按新的 isAnimated 启停 CVDisplayLink。
     func reloadInPlace() {
-        guard let engine, let item = loadedItem,
-              let source = SceneSourceFactory.make(for: item),
-              let doc = SceneDocument.build(from: source, item: item) else { return }
-        let wasPaused = paused
-        paused = true                      // 让 frameTick 在换文档期间空转
-        // 审计修复 #1:换文档(重建 engine 状态)必须与后台 frameTick 互斥 → 持锁包住整段。
+        guard !isStoppedSnapshot(), engine != nil else { return }
         renderLock.lock()
-        applyGeneralProps()
-        engine.load(document: doc, source: source)
+        let item = loadedItem
         renderLock.unlock()
-        paused = wasPaused
-        installDesktopInput()
-        applyGeneralProps()
-        if !engine.isAnimated { drawOnce() }   // 静态场景:显示链没跑,手动画一帧
-        Log.write("SceneRenderer: reloadInPlace \(item.id) → \(engine.layerCount) layers")
+        guard let item else { return }
+        frameQueue.async { [weak self] in
+            guard let self, !self.isStoppedSnapshot(), let engine = self.engine else { return }
+            guard let source = SceneSourceFactory.make(for: item),
+                  let doc = SceneDocument.build(from: source, item: item) else { return }
+            self.renderLock.lock()
+            guard !self.isStoppedSnapshot() else {
+                self.renderLock.unlock()
+                return
+            }
+            self.applyGeneralPropsLocked(for: item)
+            engine.load(document: doc, source: source)
+            let layerCount = engine.layerCount
+            let hasContent = layerCount > 0 || engine.has3DScene
+            let isAnimated = engine.isAnimated
+            if hasContent {
+                self.setLoaded(true)
+                self.applyGeneralPropsLocked(for: item)
+            }
+            if self.isPausedSnapshot() {
+                engine.pauseVideos()
+            }
+            self.renderLock.unlock()
+            Log.write("SceneRenderer: reloadInPlace \(item.id) → \(layerCount) layers, animated=\(isAnimated)")
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isStoppedSnapshot() else { return }
+                self.installDesktopInput()
+                if isAnimated {
+                    if self.displayLink == nil {
+                        self.startTime = CACurrentMediaTime()
+                        self.scaledSimTime = 0
+                        self.lastWallTime = 0
+                        self.startDisplayLink()
+                    }
+                } else {
+                    self.stopDisplayLink()
+                    self.drawOnce()
+                }
+            }
+        }
     }
 
     private func showFallback(_ item: WallpaperItem) {
@@ -396,10 +505,13 @@ final class SceneRenderer: WallpaperRenderer {
         // ⚠ 异步加载期间用户可能又切了壁纸 → 本实例已被 stop()/即将析构。此时迟到的
         //   loadAsync 回调若照常 start(),会给一个已拆除的渲染器重新建 CVDisplayLink
         //   (显示链持有回调上下文、还会往已 shutdown 的 frameQueue 投任务)。必须挡住。
-        guard !isStopped else { return }
+        guard !isStoppedSnapshot() else { return }
         installDesktopInput()
-        guard loaded, let engine else { return }
-        if engine.isAnimated {
+        guard isLoadedSnapshot(), let engine else { return }
+        renderLock.lock()
+        let isAnimated = engine.isAnimated
+        renderLock.unlock()
+        if isAnimated {
             startTime = CACurrentMediaTime()
             scaledSimTime = 0; lastWallTime = 0   // 播放速度累积器复位(避免跨次启动残留)
             startDisplayLink()
@@ -411,31 +523,46 @@ final class SceneRenderer: WallpaperRenderer {
     // MARK: - 动画循环
 
     private func startDisplayLink() {
-        guard displayLink == nil else { return }
+        guard displayLink == nil, !isStoppedSnapshot() else { return }
         var link: CVDisplayLink?
         CVDisplayLinkCreateWithActiveCGDisplays(&link)
         guard let link else { Log.write("SceneRenderer: CVDisplayLink create failed → static draw"); drawOnce(); return }
-        // ⚠ 回调上下文必须是**独立于 SceneRenderer 生命周期**的堆对象。
-        //   原来直接传 `Unmanaged.passUnretained(self)`:CVDisplayLinkStop **不保证**正在执行的回调已返回,
-        //   而切壁纸走 `renderers.forEach { $0.stop() }; renderers.removeAll()`(DesktopController),
-        //   stop() 一返回 renderer 就析构 → 在途回调里 `fromOpaque().takeUnretainedValue()` 触到已释放内存
-        //   = use-after-free(崩在 CoreVideo 私有线程,表现为切壁纸偶发闪退、栈难归因)。
-        //   改:上下文是 passRetained 的独立盒子,盒内 **weak** 持有 renderer(weak 读取线程安全,对象析构后
-        //   自动为 nil → 回调空跑);盒子在 stop() 里、**等 displayLink 释放之后**再 release(见 stop())。
+        // 回调上下文由 self.linkContext 强持有；stopDisplayLink() 会先 invalidate()，再 CVDisplayLinkStop()、
+        // CVDisplayLinkSetOutputCallback(link, nil, nil)、置 displayLink = nil，最后才释放 linkContext，
+        // 保证在途回调不会触及已释放内存。
         let box = LinkContext(self)
-        let ctx = Unmanaged.passRetained(box).toOpaque()
-        linkContext = ctx
+        linkContext = box
+        let ctx = Unmanaged.passUnretained(box).toOpaque()
         CVDisplayLinkSetOutputCallback(link, { (_, _, _, _, _, userInfo) -> CVReturn in
             guard let userInfo else { return kCVReturnSuccess }
             let box = Unmanaged<LinkContext>.fromOpaque(userInfo).takeUnretainedValue()
-            guard let me = box.owner else { return kCVReturnSuccess }   // renderer 已析构 → 空跑,不触已释放内存
-            me.lastLinkTick = CACurrentMediaTime()   // 标记显示链「刚回调过」,备用计时器据此判是否被节流
+            guard let me = box.currentOwner() else { return kCVReturnSuccess }
+            me.setLastLinkTick(CACurrentMediaTime())   // 标记显示链「刚回调过」,备用计时器据此判是否被节流
             me.scheduleFrameTick()
             return kCVReturnSuccess
         }, ctx)
-        CVDisplayLinkStart(link)
+        renderLock.lock()
         displayLink = link
+        renderLock.unlock()
+        CVDisplayLinkStart(link)
         startStallBridge()
+    }
+
+    private func stopDisplayLink() {
+        stallTimer?.cancel()
+        stallTimer = nil
+        linkContext?.invalidate()
+        renderLock.lock()
+        let link = displayLink
+        renderLock.unlock()
+        if let link {
+            CVDisplayLinkStop(link)
+            CVDisplayLinkSetOutputCallback(link, nil, nil)
+        }
+        renderLock.lock()
+        displayLink = nil
+        renderLock.unlock()
+        linkContext = nil
     }
 
     /// 备用渲染驱动:桥过台前调度切换时系统节流 CVDisplayLink 回调造成的卡顿(见 lastLinkTick 注释)。
@@ -449,12 +576,14 @@ final class SceneRenderer: WallpaperRenderer {
         let t = DispatchSource.makeTimerSource(queue: q)
         t.schedule(deadline: .now() + 0.03, repeating: 0.03, leeway: .milliseconds(5))
         t.setEventHandler { [weak self] in
-            guard let self, !self.paused, self.loaded else { return }
+            guard let self else { return }
+            let state = self.stateSnapshot()
+            guard !state.stopped, !state.paused, state.loaded else { return }
             // 兜底(审计 R5):显示器休眠时 CVDisplayLink 自然停回调 → lastLinkTick 恒旧 → 本计时器
             //   会误判成「被节流」而以 33Hz 一直渲染到黑屏上,纯耗电。PowerManager 现已监听显示器
             //   休眠/锁屏并暂停;这里再直查一次显示器状态,万一通知漏了也不会空转。
             if CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return }
-            if CACurrentMediaTime() - self.lastLinkTick > 0.05 { self.scheduleFrameTick() }
+            if CACurrentMediaTime() - state.lastLinkTick > 0.05 { self.scheduleFrameTick() }
         }
         t.resume()
         stallTimer = t
@@ -494,17 +623,19 @@ final class SceneRenderer: WallpaperRenderer {
                 renderLock.lock()
                 let lr = displayLink.map { CVDisplayLinkIsRunning($0) } ?? false
                 renderLock.unlock()
-                Log.write(String(format: "FRAMEGAP %.2fs paused=%@ link=%@", g, paused ? "Y" : "N", lr ? "run" : "stop"))
+                let isPausedNow = isPausedSnapshot()
+                Log.write(String(format: "FRAMEGAP %.2fs paused=%@ link=%@", g, isPausedNow ? "Y" : "N", lr ? "run" : "stop"))
             }
         }
         lastTickWall = _tw
         // 同上:metalLayer 是强引用 var,stop() 在 renderLock 内置 nil。这里持锁**快照**出来
         // (只取引用,不做任何重活),锁外继续用局部量;下面 renderLock 内还有一次拆除重校验。
+        let st = stateSnapshot()
         renderLock.lock()
-        let ready = !paused && loaded
         let layerRef = metalLayer
+        let itemID = loadedItem?.id ?? ""
         renderLock.unlock()
-        guard ready, let engine, let layer = layerRef else { return }
+        guard !st.stopped, !st.paused, st.loaded, let engine, let layer = layerRef else { return }
         let now = CACurrentMediaTime()
         // 帧率上限(性能/省电):CVDisplayLink 按显示器刷新率回调(120Hz 屏即 120 次/秒),
         // 这里据 frameRateCap 跳过过密的帧——壁纸是后台动效,30fps 足够且 CPU 约减半。0=不限。
@@ -512,7 +643,7 @@ final class SceneRenderer: WallpaperRenderer {
         if cap > 0, now - lastRenderTime < (1.0 / Double(cap)) - 0.001 { return }
         lastRenderTime = now
         // WE「属性」通用区·播放速度:按倍率累积 sim 时间(中途改速度连续不跳)。倍率 1.0(默认)= 现状(t=now-startTime)。
-        let speed = GeneralWallpaperSettings.shared.speedMultiplier(loadedItem?.id ?? "")
+        let speed = GeneralWallpaperSettings.shared.speedMultiplier(itemID)
         let wallDelta = lastWallTime > 0 ? (now - lastWallTime) : 0
         lastWallTime = now
         scaledSimTime += wallDelta * speed
@@ -533,7 +664,7 @@ final class SceneRenderer: WallpaperRenderer {
         // scene.general.cameraparallax。旧代码在无相机视差的壁纸上把它清零，导致 X-Ray 永远钉在中心。
         let mn = WEMouseViewportMath.normalized(point: mouse, viewport: mouseViewport)
         // 通用区「鼠标视差」只控制 camera parallax 通道；材质/粒子交互仍使用上面的真实 mn。
-        let mouseParallaxOn = GeneralWallpaperSettings.shared.mouseParallax(loadedItem?.id ?? "")
+        let mouseParallaxOn = GeneralWallpaperSettings.shared.mouseParallax(itemID)
 
         // 审计修复 #1:整段 update+render 持锁,防止主线程在此期间重建/释放 engine 状态(数据竞争)。
         // 锁内只做 GPU 命令编码(nextDrawable 可能阻塞但不回主线程同步等待),不会与主线程死锁。
@@ -543,7 +674,7 @@ final class SceneRenderer: WallpaperRenderer {
         // ⭐2026-06-24 切壁纸竞态修:L209 在锁外捕获了 engine/layer 局部;若此刻 stop() 已在主线程拿锁置
         //   loaded=false/metalLayer=nil(正在拆除),本帧不应再用 stale 的 layer 渲染(nextDrawable 可能阻塞/失败)。
         //   锁内重校验当前状态,已拆除则立刻放锁退出。
-        guard loaded, metalLayer != nil else { renderLock.unlock(); return }
+        guard isLoadedSnapshot(), !isStoppedSnapshot(), metalLayer != nil else { renderLock.unlock(); return }
         engine.setScreenResolution(pixels)
         engine.update(time: t, mouseNorm: mn, cameraParallaxEnabled: mouseParallaxOn)
         let _tU = _flog ? CACurrentMediaTime() : 0
@@ -552,7 +683,8 @@ final class SceneRenderer: WallpaperRenderer {
         // 在途门:槽满(台前调度过场,WindowServer 暂停合成)→ 立即跳帧(不阻塞在 nextDrawable ~1s)。
         guard let acq = acquireDrawable(layer) else { renderLock.unlock(); return }
         let _tD = _flog ? CACurrentMediaTime() : 0
-        let submitted = engine.render(to: acq.drawable, viewportSize: layer.drawableSize)
+        let drawableSize = layer.drawableSize
+        let submitted = engine.render(to: acq.drawable, viewportSize: drawableSize)
         if !submitted {
             // acquireDrawable 已占一个名额；未提交 present 时不会收到 addPresentedHandler，必须在这里归还。
             releaseDrawableSlot(acq.token)
@@ -562,6 +694,8 @@ final class SceneRenderer: WallpaperRenderer {
                 lastDrawableFailureLog = now
             }
         }
+        let nextFrameCount = frameCount + 1
+        let debugCursor = (nextFrameCount % 180 == 1) ? engine.debugCursorInfo : nil
         renderLock.unlock()
         if _flog {
             let total = (CACurrentMediaTime() - _t0) * 1000
@@ -571,10 +705,9 @@ final class SceneRenderer: WallpaperRenderer {
             }
         }
 
-        frameCount += 1
-        if frameCount % 180 == 1 {
-            let d = engine.debugCursorInfo
-            Log.write("SceneRenderer: frame \(frameCount) t=\(String(format: "%.1f", t))s mouse=(\(String(format: "%.2f", mn.x)),\(String(format: "%.2f", mn.y))) drawable=\(Int(layer.drawableSize.width))x\(Int(layer.drawableSize.height)) aspectMouse=(\(String(format: "%.3f", d.aspect.x)),\(String(format: "%.3f", d.aspect.y))) cursorUV=(\(String(format: "%.3f", d.cursorUV.x)),\(String(format: "%.3f", d.cursorUV.y))) canvas=\(Int(d.canvas.x))x\(Int(d.canvas.y))")
+        frameCount = nextFrameCount
+        if let d = debugCursor {
+            Log.write("SceneRenderer: frame \(frameCount) t=\(String(format: "%.1f", t))s mouse=(\(String(format: "%.2f", mn.x)),\(String(format: "%.2f", mn.y))) drawable=\(Int(drawableSize.width))x\(Int(drawableSize.height)) aspectMouse=(\(String(format: "%.3f", d.aspect.x)),\(String(format: "%.3f", d.aspect.y))) cursorUV=(\(String(format: "%.3f", d.cursorUV.x)),\(String(format: "%.3f", d.cursorUV.y))) canvas=\(Int(d.canvas.x))x\(Int(d.canvas.y))")
         }
     }
 
@@ -619,10 +752,11 @@ final class SceneRenderer: WallpaperRenderer {
     }
 
     private func drawOnce() {
-        guard loaded, let engine, let layer = metalLayer else { return }
-        updateDrawableSize()
+        guard isLoadedSnapshot(), !isStoppedSnapshot(), let engine else { return }
+        if Thread.isMainThread { updateDrawableSize() }
         // 审计修复 #1:与 frameTick 共用 engine,持锁防竞争。
         renderLock.lock()
+        guard isLoadedSnapshot(), !isStoppedSnapshot(), let layer = metalLayer else { renderLock.unlock(); return }
         engine.setScreenResolution(mouseViewportSnapshot().pixels)
         engine.update(time: 0, mouseNorm: SIMD2(0, 0))
         guard let acq = acquireDrawable(layer) else { renderLock.unlock(); return }
@@ -632,27 +766,32 @@ final class SceneRenderer: WallpaperRenderer {
     }
 
     func stop() {
-        desktopInput?.stop()
-        desktopInput = nil
-        isStopped = true
-        engine?.releaseAudio()
-        stallTimer?.cancel(); stallTimer = nil
-        // 审计修复 #1:先停显示链,再持锁拆除 —— CVDisplayLinkStop 后持锁可确保正在执行的
-        // frameTick 回调已结束(它在锁内编码),再置 nil/释放 engine 相关状态,避免拆除中竞争。
-        if let link = displayLink { CVDisplayLinkStop(link) }
+        let alreadyStopped = markStopped()
+        if alreadyStopped { return }
+        // 先停显示链并解绑回调，确保在途回调彻底退出后再释放 linkContext。
+        stopDisplayLink()
         renderLock.lock()
-        displayLink = nil
-        metalLayer?.removeFromSuperlayer()
+        engine?.releaseAudio()
+        let layer = metalLayer
         metalLayer = nil
-        loaded = false
         renderLock.unlock()
-        // 显示链已 Stop 且强引用已置 nil(CVDisplayLink 的最后一次 release 会停掉并 join 它的线程),
-        // 此后不会再有回调进来 → 现在才可以安全释放回调上下文盒子。顺序不能反:先放盒子再放链
-        // 会让在途回调 fromOpaque 到已释放的盒子。
-        if let c = linkContext { Unmanaged<LinkContext>.fromOpaque(c).release(); linkContext = nil }
-        fallbackImageView?.removeFromSuperview()
+
+        let input = desktopInput
+        desktopInput = nil
+        let fallback = fallbackImageView
         fallbackImageView = nil
         hostView = nil
+        if Thread.isMainThread {
+            input?.stop()
+            layer?.removeFromSuperlayer()
+            fallback?.removeFromSuperview()
+        } else {
+            DispatchQueue.main.async {
+                input?.stop()
+                layer?.removeFromSuperlayer()
+                fallback?.removeFromSuperview()
+            }
+        }
         frameQueue.shutdown()
         // shutdown() 会丢弃已入队但未执行的帧任务(它们的 defer 不会跑)→ 显式复位帧门,
         // 使旗标不会滞留在 true。旧实现这里是 DispatchSemaphore,丢任务=计数不还=析构 SIGTRAP。
@@ -671,19 +810,21 @@ final class SceneRenderer: WallpaperRenderer {
         guard needsInput else {
             desktopInput = WallpaperDesktopInput(view: hostView, isEnabled: { [weak self] in
                 guard let self else { return false }
-                return !self.isStopped && !self.paused
+                let st = self.stateSnapshot()
+                return !st.stopped && !st.paused
             })
             return
         }
         desktopInput = WallpaperDesktopInput(view: hostView, isEnabled: { [weak self] in
             guard let self else { return false }
-            return self.loaded && !self.isStopped && !self.paused
+            let st = self.stateSnapshot()
+            return st.loaded && !st.stopped && !st.paused
         }, hitTest: { [weak self] point, completion in
             guard let self else { completion(false); return }
             let accepted = self.frameQueue.async { [weak self] in
                 guard let self else { DispatchQueue.main.async { completion(false) }; return }
                 self.renderLock.lock()
-                let hit = self.loaded && self.cursorRevision == revision &&
+                let hit = self.isLoadedSnapshot() && !self.isStoppedSnapshot() && self.cursorRevision == revision &&
                     self.engine?.containsCursorHotspot(at: point) == true
                 self.renderLock.unlock()
                 DispatchQueue.main.async { completion(hit) }
@@ -694,7 +835,7 @@ final class SceneRenderer: WallpaperRenderer {
                 guard let self else { return }
                 self.renderLock.lock()
                 defer { self.renderLock.unlock() }
-                guard self.loaded, self.cursorRevision == revision else { return }
+                guard self.isLoadedSnapshot(), !self.isStoppedSnapshot(), self.cursorRevision == revision else { return }
                 self.engine?.routeCursor(phase, at: point)
             }
         })
@@ -707,18 +848,24 @@ final class SceneRenderer: WallpaperRenderer {
     }
 
     func pause() {
-        paused = true
+        setPaused(true)
         desktopInput?.invalidateHotspots()
         // ⭐不停 CVDisplayLink——只靠 frameTick 的 `!paused` 提前返回跳过渲染。这样 resume 是即时旗标翻转,
         //   没有 CVDisplayLinkStart 冷重启的 ~1s 延迟(台前调度「显示桌面」后壁纸恢复卡顿的真因之一)。
         //   被全屏 App 完全遮挡时 macOS 会自动 throttle 本(离屏)窗口的显示链回调,空转(早返回)开销可忽略。
+        renderLock.lock()
         engine?.pauseVideos()
+        renderLock.unlock()
     }
 
     func resume() {
-        paused = false
+        guard !isStoppedSnapshot() else { return }
+        setPaused(false)
+        renderLock.lock()
         engine?.resumeVideos()
-        if let link = displayLink {
+        let link = displayLink
+        renderLock.unlock()
+        if let link {
             if !CVDisplayLinkIsRunning(link) { CVDisplayLinkStart(link) }
         } else {
             drawOnce()
@@ -729,8 +876,14 @@ final class SceneRenderer: WallpaperRenderer {
     /// v = 全局音量。⚠ 同 VideoRenderer:必须再乘每壁纸音量,否则拖全局滑条会覆盖掉
     /// 用户为该壁纸单独设的音量(load 的 307 行用的就是这个乘积)。
     func setVolume(_ v: Double) {
+        renderLock.lock()
+        defer { renderLock.unlock() }
         guard let item = loadedItem else { engine?.setAudioVolume(v); return }
         engine?.setAudioVolume(v * GeneralWallpaperSettings.shared.volume(item.id) / 100.0)
     }
-    func setMuted(_ m: Bool) { engine?.setAudioMuted(m) }
+    func setMuted(_ m: Bool) {
+        renderLock.lock()
+        engine?.setAudioMuted(m)
+        renderLock.unlock()
+    }
 }

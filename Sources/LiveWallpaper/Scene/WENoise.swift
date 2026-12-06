@@ -42,8 +42,14 @@ enum WENoise {
     @inline(__always) static func lerp(_ t: Double, _ a: Double, _ b: Double) -> Double { a + t*(b-a) }
 
     static func perlin(_ px: Double, _ py: Double, _ pz: Double) -> Double {
-        let X = Int(floor(px)) & 255, Y = Int(floor(py)) & 255, Z = Int(floor(pz)) & 255
-        let x = px - floor(px), y = py - floor(py), z = pz - floor(pz)
+        guard px.isFinite && py.isFinite && pz.isFinite else { return 0 }
+        // Perlin 置换表周期为 256(精确 2^8):先取余压进 (-256, 256),保留小数位且避免极大坐标转 Int 触发 trap。
+        let wx = px.truncatingRemainder(dividingBy: 256.0)
+        let wy = py.truncatingRemainder(dividingBy: 256.0)
+        let wz = pz.truncatingRemainder(dividingBy: 256.0)
+        let fx = floor(wx), fy = floor(wy), fz = floor(wz)
+        let X = Int(fx) & 255, Y = Int(fy) & 255, Z = Int(fz) & 255
+        let x = wx - fx, y = wy - fy, z = wz - fz
         let u = ease(x), v = ease(y), w = ease(z)
         let A = perm[X] + Y, AA = perm[A] + Z, AB = perm[A+1] + Z
         let B = perm[X+1] + Y, BA = perm[B] + Z, BB = perm[B+1] + Z

@@ -58,31 +58,47 @@ final class AudioPlayback: NSObject, AVAudioPlayerDelegate, @unchecked Sendable 
             applyVolume(g)
             if !desc.startSilent { startGroup(g) }
         }
-        Log.write("AudioPlayback: loaded \(groups.count) sound group(s), muted=\(muted)")
+        let count = lock.withLock { groups.count }
+        Log.write("AudioPlayback: loaded \(count) sound group(s), muted=\(muted)")
     }
 
     /// 停止并释放所有 player + 删临时文件 + 取消计时器。
     func stop() {
         lock.lock()
         let gs = groups; groups = []
-        gapTimers.forEach { $0.invalidate() }; gapTimers = []
+        let timers = gapTimers; gapTimers = []
         lock.unlock()
+        if !timers.isEmpty {
+            if Thread.isMainThread {
+                timers.forEach { $0.invalidate() }
+            } else {
+                DispatchQueue.main.async { timers.forEach { $0.invalidate() } }
+            }
+        }
         for g in gs {
-            for p in g.players { p.stop() }
+            for p in g.players {
+                p.delegate = nil
+                p.stop()
+            }
             for u in g.tempURLs { try? FileManager.default.removeItem(at: u) }
         }
     }
 
     /// SceneScript thisScene.getLayer(...).play(). Only a sound in the active scene can play.
     func playFromScript(id: Int) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !paused, !muted, let group = groups.first(where: { $0.desc.id == id }),
-              !group.players.isEmpty else { return }
-        let player = group.players[group.current]
-        player.numberOfLoops = group.desc.playbackmode?.lowercased() == "loop" && group.players.count == 1 ? -1 : 0
-        player.currentTime = 0
-        player.play()
+        let action: (player: AVAudioPlayer, loops: Int)? = lock.withLock {
+            guard !paused, !muted,
+                  let group = groups.first(where: { $0.desc.id == id }),
+                  !group.players.isEmpty else { return nil }
+            let idx = min(max(0, group.current), group.players.count - 1)
+            group.current = idx
+            let loops = group.desc.playbackmode?.lowercased() == "loop" && group.players.count == 1 ? -1 : 0
+            return (group.players[idx], loops)
+        }
+        guard let action else { return }
+        action.player.numberOfLoops = action.loops
+        action.player.currentTime = 0
+        action.player.play()
     }
 
     func pause() {
@@ -99,8 +115,7 @@ final class AudioPlayback: NSObject, AVAudioPlayerDelegate, @unchecked Sendable 
             //   原来单曲组无条件 play() → 睡眠唤醒 pause→resume 会把从未播过的 startsilent 音效
             //   强行播一遍(且绕过 startGroup,连 numberOfLoops=-1 都没设)。
             if g.desc.startSilent { continue }
-            if g.players.count == 1 { g.players[0].play() }
-            else if !g.players.contains(where: { $0.isPlaying }) { startGroup(g) }
+            if !g.players.contains(where: { $0.isPlaying }) { startGroup(g) }
         }
     }
 
@@ -126,17 +141,18 @@ final class AudioPlayback: NSObject, AVAudioPlayerDelegate, @unchecked Sendable 
     /// mediaPlaybackChanged/mediaTimelineChanged。
     func mediaSnapshot() -> (state: Int, position: Double, duration: Double) {
         lock.lock()
-        let gs = groups
+        let hasGroups = !groups.isEmpty
         let isPaused = paused
         let isMuted = muted
+        let players = groups.flatMap(\.players)
+        let fallbackPlayer: AVAudioPlayer? = groups.compactMap { group in
+            guard !group.players.isEmpty else { return nil }
+            let idx = min(max(0, group.current), group.players.count - 1)
+            return group.players[idx]
+        }.first
         lock.unlock()
-        guard !gs.isEmpty else { return (0, 0, 0) }
-        let players = gs.flatMap(\.players)
-        let active = players.first(where: { $0.isPlaying })
-            ?? gs.compactMap { group in
-                guard !group.players.isEmpty else { return nil }
-                return group.players[min(group.current, group.players.count - 1)]
-            }.first
+        guard hasGroups else { return (0, 0, 0) }
+        let active = players.first(where: { $0.isPlaying }) ?? fallbackPlayer
         let state: Int
         if active?.isPlaying == true { state = 1 }
         else if isPaused { state = 2 }
@@ -156,18 +172,21 @@ final class AudioPlayback: NSObject, AVAudioPlayerDelegate, @unchecked Sendable 
 
     /// 起播一个组:单曲 → 无限循环;多曲 → 当前曲播一次(结束后 delegate 续下一首)。
     private func startGroup(_ g: Group) {
-        lock.lock(); let m = muted; let p = paused; lock.unlock()
-        guard !m, !p, !g.players.isEmpty else { return }
-        if g.players.count == 1 {
-            g.players[0].numberOfLoops = -1   // gapless 无限循环
-            g.players[0].play()
-        } else {
-            g.current = min(g.current, g.players.count - 1)
-            let pl = g.players[g.current]
-            pl.numberOfLoops = 0
-            pl.currentTime = 0
-            pl.play()
+        let action: (player: AVAudioPlayer, loops: Int, resetTime: Bool)? = lock.withLock {
+            guard !muted, !paused,
+                  groups.contains(where: { $0 === g }),
+                  !g.players.isEmpty else { return nil }
+            if g.players.count == 1 {
+                return (g.players[0], -1, false)
+            }
+            let idx = min(max(0, g.current), g.players.count - 1)
+            g.current = idx
+            return (g.players[idx], 0, true)
         }
+        guard let action else { return }
+        action.player.numberOfLoops = action.loops
+        if action.resetTime { action.player.currentTime = 0 }
+        action.player.play()
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
@@ -188,12 +207,19 @@ final class AudioPlayback: NSObject, AVAudioPlayerDelegate, @unchecked Sendable 
         lock.unlock()
         let fire = { [weak self, weak g] in guard let self, let g else { return }; self.startGroup(g) }
         if gap > 0 {
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self, weak g] in
+                guard let self, let g else { return }
+                let stillActive = self.lock.withLock { self.groups.contains(where: { $0 === g }) }
+                guard stillActive else { return }
                 let t = Timer.scheduledTimer(withTimeInterval: gap, repeats: false) { _ in fire() }
                 // 清掉已触发/已失效的,否则 random 模式每次曲间静默都往数组塞一个、永不回收。
                 self.lock.lock()
-                self.gapTimers.removeAll { !$0.isValid }
-                self.gapTimers.append(t)
+                if self.groups.contains(where: { $0 === g }) {
+                    self.gapTimers.removeAll { !$0.isValid }
+                    self.gapTimers.append(t)
+                } else {
+                    t.invalidate()
+                }
                 self.lock.unlock()
             }
         } else {

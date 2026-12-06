@@ -2,6 +2,42 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
+private final class ApplyDebouncer: ObservableObject {
+    private var pending: DispatchWorkItem?
+    private var latestAction: (() -> Void)?
+
+    func schedule(delay: TimeInterval = 0.075, _ action: @escaping () -> Void) {
+        pending?.cancel()
+        latestAction = action
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pending = nil
+            let act = self.latestAction
+            self.latestAction = nil
+            act?()
+        }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func flush() {
+        guard let work = pending else { return }
+        work.cancel()
+        pending = nil
+        let act = latestAction
+        latestAction = nil
+        act?()
+    }
+
+    func cancel() {
+        pending?.cancel()
+        pending = nil
+        latestAction = nil
+    }
+
+    deinit { pending?.cancel() }
+}
+
 /// 主界面右侧滑出的壁纸设置边栏(嵌入式,随窗口高度撑满)。
 /// 选中壁纸即应用 + 滑出本边栏,在此直接调该壁纸的可调属性。
 struct WallpaperSettingsPanel: View {
@@ -14,10 +50,12 @@ struct WallpaperSettingsPanel: View {
     @State private var version = 0   // 改动后递增,触发条件重算 + 控件刷新
     @ObservedObject private var store = WallpaperPropertyStore.shared
     @ObservedObject private var presets = WallpaperPresetStore.shared
+    @StateObject private var applyDebouncer = ApplyDebouncer()
     @State private var selectedPresetID: UUID?
+    @State private var previewImage: NSImage?
     /// WE 的 schemecolor 对未绑定画面效果的视频仍作为壁纸配色方案存在；在 macOS 侧用于当前属性面板的
     /// 强调色，场景壁纸若把它绑定到图层/特效则还会继续走 WallpaperPropertyStore 影响画面。
-    private var accent: Color {
+    private func resolvedAccent(schemeColorProp: WallpaperProperty?) -> Color {
         if let property = schemeColorProp,
            case .color(let c) = store.value(forID: item.id, property: property, folderURL: item.folderURL) {
             return Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z))
@@ -25,13 +63,8 @@ struct WallpaperSettingsPanel: View {
         return .accentColor
     }
 
-    /// 直接从 item 派生,绝不为空/失步(修「时全时空」)。
-    private var allProperties: [WallpaperProperty] {
-        store.properties(forID: item.id, folderURL: item.folderURL, wallpaperType: item.type)
-    }
     /// 按 condition 过滤后实际显示的(condition 依赖当前值,version 变就重算)。
-    private var visibleProperties: [WallpaperProperty] {
-        let all = allProperties
+    private func visibleProperties(from all: [WallpaperProperty]) -> [WallpaperProperty] {
         _ = version   // 让 SwiftUI 知道依赖 version
         return all.filter {
             store.conditionMet($0.condition, forID: item.id, allProps: all, folderURL: item.folderURL)
@@ -50,25 +83,46 @@ struct WallpaperSettingsPanel: View {
             }
         }
     }
-    private var renderUnits: [RenderUnit] {
-        let props = visibleProperties
+    private func customRenderUnits(from visible: [WallpaperProperty]) -> [RenderUnit] {
         var units: [RenderUnit] = []
         var i = 0
-        while i < props.count {
-            if let g = props[i].group {
+        while i < visible.count {
+            if let g = visible[i].group {
                 var members: [WallpaperProperty] = []
-                while i < props.count, props[i].group == g { members.append(props[i]); i += 1 }
-                units.append(.group(title: g, props: members))
+                while i < visible.count, visible[i].group == g {
+                    if visible[i].id != "schemecolor" { members.append(visible[i]) }
+                    i += 1
+                }
+                if !members.isEmpty { units.append(.group(title: g, props: members)) }
             } else {
-                units.append(.single(props[i])); i += 1
+                if visible[i].id != "schemecolor" { units.append(.single(visible[i])) }
+                i += 1
             }
         }
         return units
     }
 
+    private func applyImmediately() {
+        version += 1
+        applyDebouncer.cancel()
+        onApply()
+    }
+
+    private func applyDebounced() {
+        version += 1
+        applyDebouncer.schedule { onApply() }
+    }
+
     var body: some View {
+        let props = store.properties(forID: item.id, folderURL: item.folderURL, wallpaperType: item.type)
+        let schemeColorProp = props.first { $0.id == "schemecolor" }
+        let accent = resolvedAccent(schemeColorProp: schemeColorProp)
+        let visible = visibleProperties(from: props)
+        let units = customRenderUnits(from: visible)
+        let editableCount = visible.filter { $0.type != .label }.count
+
         VStack(spacing: 0) {
-            header
+            header(accent: accent)
             Divider().opacity(0.4)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -82,18 +136,24 @@ struct WallpaperSettingsPanel: View {
                     sectionDivider(title: "属性")
                     GeneralPropertiesSection(item: item, accent: accent,
                                              schemeColorProp: schemeColorProp,
-                                             onChange: { version += 1; onApply() })
+                                             onChange: applyImmediately,
+                                             onSliderChange: applyDebounced,
+                                             onSliderCommit: { applyDebouncer.flush() })
                     // project.json 自定义属性(去掉已并进通用区的 schemecolor)。
-                    if !customRenderUnits.isEmpty {
+                    if !units.isEmpty {
                         sectionDivider(title: "壁纸专属")
-                        ForEach(customRenderUnits) { unit in
+                        ForEach(units) { unit in
                             switch unit {
                             case .single(let prop):
                                 PropertyControl(item: item, prop: prop, accent: accent,
-                                                onChange: { version += 1; onApply() })
+                                                onChange: applyImmediately,
+                                                onSliderChange: applyDebounced,
+                                                onSliderCommit: { applyDebouncer.flush() })
                             case .group(let title, let members):
                                 PropertyGroupSection(item: item, title: title, props: members, accent: accent,
-                                                     onChange: { version += 1; onApply() })
+                                                     onChange: applyImmediately,
+                                                     onSliderChange: applyDebounced,
+                                                     onSliderCommit: { applyDebouncer.flush() })
                             }
                         }
                     }
@@ -106,7 +166,7 @@ struct WallpaperSettingsPanel: View {
                 // 会发通知让 body 自然重算重读 value,无需强制重建。
             }
             Divider().opacity(0.4)
-            resetBar
+            resetBar(count: editableCount)
             // 取消订阅栏(始终在底部,即使无可调属性也可用)。
             if onUnsubscribe != nil {
                 Divider().opacity(0.4)
@@ -118,20 +178,15 @@ struct WallpaperSettingsPanel: View {
         .tint(accent)
         .id(item.id)   // 切换壁纸时强制重建,彻底避免状态残留
         .onAppear { selectedPresetID = presets.presets(for: item.id).first?.id }
-    }
-
-    /// project.json 里的 schemecolor 属性(若有)→ 并进通用区「主题配色」。
-    private var schemeColorProp: WallpaperProperty? {
-        allProperties.first { $0.id == "schemecolor" }
-    }
-    /// 自定义属性渲染单元:从 renderUnits 里剔除 schemecolor(已在通用区显示)。
-    private var customRenderUnits: [RenderUnit] {
-        renderUnits.compactMap { unit in
-            switch unit {
-            case .single(let p): return p.id == "schemecolor" ? nil : unit
-            case .group(let title, let ps):
-                let kept = ps.filter { $0.id != "schemecolor" }
-                return kept.isEmpty ? nil : .group(title: title, props: kept)
+        .onDisappear { applyDebouncer.flush() }
+        .task(id: item.id) {
+            previewImage = nil
+            guard let url = item.previewURL else { return }
+            let loaded: NSImage? = await withCheckedContinuation { cont in
+                ThumbnailCache.shared.thumbnail(for: url) { cont.resume(returning: $0) }
+            }
+            if !Task.isCancelled {
+                previewImage = loaded
             }
         }
     }
@@ -145,7 +200,7 @@ struct WallpaperSettingsPanel: View {
         .padding(.top, 6).padding(.bottom, 2)
     }
 
-    private var header: some View {
+    private func header(accent: Color) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "slider.horizontal.3").font(.system(size: 15)).foregroundStyle(accent)
             VStack(alignment: .leading, spacing: 1) {
@@ -164,7 +219,7 @@ struct WallpaperSettingsPanel: View {
     private var wallpaperInfo: some View {
         HStack(alignment: .top, spacing: 12) {
             Group {
-                if let url = item.previewURL, let image = NSImage(contentsOf: url) {
+                if let image = previewImage {
                     Image(nsImage: image).resizable().scaledToFill()
                 } else {
                     ZStack {
@@ -352,18 +407,18 @@ struct WallpaperSettingsPanel: View {
         alert.runModal()
     }
 
-    private var resetBar: some View {
+    private func resetBar(count: Int) -> some View {
         HStack {
             Button {
                 store.reset(forID: item.id, folderURL: item.folderURL)
                 GeneralWallpaperSettings.shared.reset(item.id)   // 通用区也恢复默认
-                version += 1; onApply()
+                applyImmediately()
             } label: {
                 Label("恢复默认", systemImage: "arrow.uturn.backward").font(.system(size: 11.5))
             }
             .buttonStyle(.plain).foregroundStyle(.secondary)
             Spacer()
-            Text("\(visibleProperties.filter { $0.type != .label }.count) 项").font(.system(size: 11)).foregroundStyle(.tertiary)
+            Text("\(count) 项").font(.system(size: 11)).foregroundStyle(.tertiary)
         }
         .padding(.horizontal, 16).padding(.vertical, 12)
     }
@@ -391,9 +446,13 @@ struct GeneralPropertiesSection: View {
     let accent: Color
     let schemeColorProp: WallpaperProperty?   // project.json 的 schemecolor(若有)
     var onChange: () -> Void
+    var onSliderChange: (() -> Void)? = nil
+    var onSliderCommit: (() -> Void)? = nil
 
     @ObservedObject private var g = GeneralWallpaperSettings.shared
     @ObservedObject private var propStore = WallpaperPropertyStore.shared
+
+    private var sliderChanged: () -> Void { onSliderChange ?? onChange }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -418,12 +477,12 @@ struct GeneralPropertiesSection: View {
 
             if supportsMediaControls || item.type == .web {
                 sliderRow(label: "音量", value: Binding(get: { g.volume(item.id) },
-                                                      set: { g.setVolume($0, item.id); onChange() }),
+                                                      set: { g.setVolume($0, item.id); sliderChanged() }),
                           range: 0...100, format: "%.0f")
             }
             if supportsMediaControls {
                 sliderRow(label: "播放速度", value: Binding(get: { g.playbackSpeed(item.id) },
-                                                         set: { g.setPlaybackSpeed($0, item.id); onChange() }),
+                                                         set: { g.setPlaybackSpeed($0, item.id); sliderChanged() }),
                           range: 0...100, format: "%.0f")
 
                 HStack {
@@ -440,7 +499,7 @@ struct GeneralPropertiesSection: View {
                 }
 
                 sliderRow(label: "位置", value: Binding(get: { g.position(item.id) },
-                                                       set: { g.setPosition($0, item.id); onChange() }),
+                                                       set: { g.setPosition($0, item.id); sliderChanged() }),
                           range: 0...100, format: "%.0f")
                     .opacity(positionAvailable ? 1 : 0.45)
                     .disabled(!positionAvailable)
@@ -480,13 +539,13 @@ struct GeneralPropertiesSection: View {
                 if g.showColorOptions(item.id) {
                     VStack(alignment: .leading, spacing: 10) {
                         sliderRow(label: "亮度", value: Binding(get: { g.brightness(item.id) },
-                                                              set: { g.setBrightness($0, item.id); onChange() }),
+                                                              set: { g.setBrightness($0, item.id); sliderChanged() }),
                                   range: 0...200, format: "%.0f")
                         sliderRow(label: "对比度", value: Binding(get: { g.contrast(item.id) },
-                                                               set: { g.setContrast($0, item.id); onChange() }),
+                                                               set: { g.setContrast($0, item.id); sliderChanged() }),
                                   range: 0...200, format: "%.0f")
                         sliderRow(label: "饱和度", value: Binding(get: { g.saturation(item.id) },
-                                                               set: { g.setSaturation($0, item.id); onChange() }),
+                                                               set: { g.setSaturation($0, item.id); sliderChanged() }),
                                   range: 0...200, format: "%.0f")
                     }
                     .padding(10)
@@ -534,7 +593,9 @@ struct GeneralPropertiesSection: View {
                 Text(String(format: format, value.wrappedValue)).font(.system(size: 10.5).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            Slider(value: value, in: range).tint(accent)
+            Slider(value: value, in: range, onEditingChanged: { editing in
+                if !editing { onSliderCommit?() }
+            }).tint(accent)
         }
     }
 }
@@ -545,6 +606,8 @@ struct PropertyControl: View {
     let prop: WallpaperProperty
     let accent: Color
     var onChange: () -> Void
+    var onSliderChange: (() -> Void)? = nil
+    var onSliderCommit: (() -> Void)? = nil
 
     @ObservedObject private var store = WallpaperPropertyStore.shared
 
@@ -587,7 +650,9 @@ struct PropertyControl: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                Slider(value: numberBinding(value), in: prop.sliderRange).tint(accent)
+                Slider(value: numberBinding(value), in: prop.sliderRange, onEditingChanged: { editing in
+                    if !editing { onSliderCommit?() }
+                }).tint(accent)
             }
         case .combo:
             HStack {
@@ -629,7 +694,7 @@ struct PropertyControl: View {
     }
     private func numberBinding(_ v: WallpaperProperty.Value) -> Binding<Double> {
         Binding(get: { if case .number(let n) = v { return n }; return prop.sliderMin },
-                set: { store.setValue(.number($0), forID: item.id, propertyKey: prop.id); onChange() })
+                set: { store.setValue(.number($0), forID: item.id, propertyKey: prop.id); (onSliderChange ?? onChange)() })
     }
     private func stringBinding(_ v: WallpaperProperty.Value) -> Binding<String> {
         Binding(get: { if case .string(let s) = v { return s }; return "" },
@@ -645,6 +710,8 @@ struct PropertyGroupSection: View {
     let props: [WallpaperProperty]
     let accent: Color
     var onChange: () -> Void
+    var onSliderChange: (() -> Void)? = nil
+    var onSliderCommit: (() -> Void)? = nil
 
     @State private var expanded = false
 
@@ -670,170 +737,15 @@ struct PropertyGroupSection: View {
             if expanded {
                 VStack(alignment: .leading, spacing: 14) {
                     ForEach(props) { p in
-                        PropertyControl(item: item, prop: p, accent: accent, onChange: onChange)
+                        PropertyControl(item: item, prop: p, accent: accent,
+                                        onChange: onChange,
+                                        onSliderChange: onSliderChange,
+                                        onSliderCommit: onSliderCommit)
                     }
                 }
                 .padding(.leading, 6)
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-    }
-}
-
-/// 单个壁纸的设置面板:读 project.json 的可调属性,生成控件,改动即时持久化 + 通知重渲染。
-struct WallpaperSettingsView: View {
-    let item: WallpaperItem
-    var onApply: () -> Void          // 改动后回调(重新加载该壁纸使其生效)
-    var onClose: () -> Void
-
-    @State private var properties: [WallpaperProperty] = []
-    @State private var version = 0   // 改动后刷新
-    private let store = WallpaperPropertyStore.shared
-    private let accent = Color.accentColor
-
-    var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider().opacity(0.4)
-            if properties.isEmpty {
-                emptyState
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        ForEach(properties) { prop in
-                            propertyRow(prop)
-                        }
-                    }
-                    .padding(20)
-                    .id(version)
-                }
-            }
-            Divider().opacity(0.4)
-            footer
-        }
-        .frame(width: 440, height: 560)
-        .background(VisualEffectView(material: .windowBackground).ignoresSafeArea())
-        .onAppear { properties = store.properties(forID: item.id, folderURL: item.folderURL, wallpaperType: item.type) }
-    }
-
-    private var header: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "slider.horizontal.3").font(.system(size: 18)).foregroundStyle(accent)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("壁纸设置").font(.system(size: 15, weight: .bold))
-                Text(item.title).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, 18).padding(.vertical, 16)
-    }
-
-    @ViewBuilder
-    private func propertyRow(_ prop: WallpaperProperty) -> some View {
-        let value = store.value(forID: item.id, property: prop, folderURL: item.folderURL)
-        switch prop.type {
-        case .bool:
-            Toggle(isOn: boolBinding(prop, value)) {
-                Text(prop.label).font(.system(size: 13))
-            }
-            .toggleStyle(.switch).tint(accent)
-        case .color:
-            HStack {
-                Text(prop.label).font(.system(size: 13))
-                Spacer()
-                ColorPicker("", selection: colorBinding(prop, value), supportsOpacity: false)
-                    .labelsHidden()
-            }
-        case .slider:
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(prop.label).font(.system(size: 13))
-                    Spacer()
-                    if case .number(let n) = value {
-                        Text(String(format: "%.2f", n)).font(.system(size: 11).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Slider(value: numberBinding(prop, value), in: prop.sliderRange)
-                    .tint(accent)
-            }
-        case .combo:
-            HStack {
-                Text(prop.label).font(.system(size: 13))
-                Spacer()
-                Picker("", selection: stringBinding(prop, value)) {
-                    ForEach(prop.comboOptions, id: \.value) { opt in
-                        Text(opt.label).tag(opt.value)
-                    }
-                }
-                .labelsHidden().fixedSize()
-            }
-        case .textinput:
-            VStack(alignment: .leading, spacing: 4) {
-                Text(prop.label).font(.system(size: 13))
-                TextField("", text: stringBinding(prop, value))
-                    .textFieldStyle(.roundedBorder).font(.system(size: 12))
-            }
-        case .label:
-            EmptyView()
-        }
-    }
-
-    private var footer: some View {
-        HStack {
-            Button {
-                store.reset(forID: item.id, folderURL: item.folderURL)
-                version += 1
-                onApply()
-            } label: {
-                Label("恢复默认", systemImage: "arrow.uturn.backward")
-                    .font(.system(size: 12))
-            }
-            .buttonStyle(.plain).foregroundStyle(.secondary)
-            Spacer()
-            Button("完成") { onClose() }
-                .keyboardShortcut(.defaultAction)
-        }
-        .padding(.horizontal, 18).padding(.vertical, 14)
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "slider.horizontal.below.rectangle").font(.system(size: 36)).foregroundStyle(.tertiary)
-            Text("这个壁纸没有可调属性").font(.system(size: 13)).foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.vertical, 40)
-    }
-
-    // MARK: - Bindings(改动即写入 + 触发重渲染)
-
-    private func boolBinding(_ p: WallpaperProperty, _ v: WallpaperProperty.Value) -> Binding<Bool> {
-        Binding(
-            get: { if case .bool(let b) = v { return b }; return false },
-            set: { store.setValue(.bool($0), forID: item.id, propertyKey: p.id); version += 1; onApply() }
-        )
-    }
-    private func colorBinding(_ p: WallpaperProperty, _ v: WallpaperProperty.Value) -> Binding<Color> {
-        Binding(
-            get: { if case .color(let c) = v { return Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z)) }; return .white },
-            set: { newColor in
-                let rgb = NSColor(newColor).usingColorSpace(.sRGB) ?? .white
-                store.setValue(.color(SIMD3(Float(rgb.redComponent), Float(rgb.greenComponent), Float(rgb.blueComponent))),
-                               forID: item.id, propertyKey: p.id)
-                version += 1; onApply()
-            }
-        )
-    }
-    private func numberBinding(_ p: WallpaperProperty, _ v: WallpaperProperty.Value) -> Binding<Double> {
-        Binding(
-            get: { if case .number(let n) = v { return n }; return p.sliderMin },
-            set: { store.setValue(.number($0), forID: item.id, propertyKey: p.id); version += 1; onApply() }
-        )
-    }
-    private func stringBinding(_ p: WallpaperProperty, _ v: WallpaperProperty.Value) -> Binding<String> {
-        Binding(
-            get: { if case .string(let s) = v { return s }; return "" },
-            set: { store.setValue(.string($0), forID: item.id, propertyKey: p.id); version += 1; onApply() }
-        )
     }
 }

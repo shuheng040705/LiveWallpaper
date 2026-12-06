@@ -15,6 +15,10 @@ import UniformTypeIdentifiers
 final class WebRenderer: NSObject, WallpaperRenderer, WKNavigationDelegate, WKURLSchemeHandler, WKUIDelegate {
 
     static let scheme = "lwwp"          // Live Wallpaper Web Project
+    /// 网页壁纸专用的持久化 WebKit 数据存储标识：
+    /// 既保留壁纸在 localStorage / IndexedDB 里保存的位置、缩放、组件开关等状态（重启不重置），
+    /// 又与 Steam 网页登录所用的 WKWebsiteDataStore.default() 完全隔离。
+    private static let wallpaperDataStoreID = UUID(uuidString: "6C775750-5765-6253-746F-726167653031")!
 
     private var webView: WebWallpaperView?
     private var desktopInput: WallpaperDesktopInput?
@@ -26,6 +30,27 @@ final class WebRenderer: NSObject, WallpaperRenderer, WKNavigationDelegate, WKUR
     private var documentReady = false
     private var frameRateObserver: AnyCancellable?
     private var lastFrameRate: Int?
+
+    /// 打破 `WKWebViewConfiguration.setURLSchemeHandler` 对 handler 的强引用环。
+    private final class WeakSchemeHandler: NSObject, WKURLSchemeHandler {
+        weak var owner: WebRenderer?
+        init(owner: WebRenderer) { self.owner = owner }
+
+        func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+            guard let owner else {
+                urlSchemeTask.didFailWithError(URLError(.cancelled))
+                return
+            }
+            owner.webView(webView, start: urlSchemeTask)
+        }
+
+        func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+            owner?.webView(webView, stop: urlSchemeTask)
+        }
+    }
+
+    private let ioQueue = DispatchQueue(label: "com.a55555.livewallpaper.webrenderer.io",
+                                        qos: .userInitiated, attributes: .concurrent)
 
     /// 审计修复(#7):进行中的 scheme task 集合 + 已取消标记。WKWebView 在 stop()/导航中断时会调
     ///   webView(_:stop:) 取消进行中的 task;此后再调该 task 的 didReceive/didFinish 会崩。
@@ -39,7 +64,10 @@ final class WebRenderer: NSObject, WallpaperRenderer, WKNavigationDelegate, WKUR
     }
     /// 该 task 是否仍活跃(未被 stop 取消)。回调前调用。
     private func isTaskActive(_ task: WKURLSchemeTask) -> Bool {
-        taskLock.lock(); defer { taskLock.unlock() }; return activeTasks.contains(ObjectIdentifier(task))
+        isTaskIDActive(ObjectIdentifier(task))
+    }
+    private func isTaskIDActive(_ id: ObjectIdentifier) -> Bool {
+        taskLock.lock(); defer { taskLock.unlock() }; return activeTasks.contains(id)
     }
     private func endTask(_ task: WKURLSchemeTask) {
         taskLock.lock(); activeTasks.remove(ObjectIdentifier(task)); taskLock.unlock()
@@ -48,8 +76,13 @@ final class WebRenderer: NSObject, WallpaperRenderer, WKNavigationDelegate, WKUR
     func attach(to host: NSView) {
         host.wantsLayer = true
         let config = WKWebViewConfiguration()
+        if #available(macOS 14.0, *) {
+            config.websiteDataStore = WKWebsiteDataStore(forIdentifier: Self.wallpaperDataStoreID)
+        } else {
+            config.websiteDataStore = .default()
+        }
         config.mediaTypesRequiringUserActionForPlayback = []   // 允许自动播放
-        config.setURLSchemeHandler(self, forURLScheme: Self.scheme)
+        config.setURLSchemeHandler(WeakSchemeHandler(owner: self), forURLScheme: Self.scheme)
         WebMediaCapturePolicy.install(into: config.userContentController)
         WebWallpaperHotspots.install(in: config.userContentController)
         config.userContentController.addUserScript(WKUserScript(source: WebWallpaperMedia.script,
@@ -77,7 +110,10 @@ final class WebRenderer: NSObject, WallpaperRenderer, WKNavigationDelegate, WKUR
         // Web 壁纸是不受信任的第三方内容。它可以播放已有媒体，但绝不允许通过 getUserMedia
         // 打开 Mac 的摄像头或麦克风，否则仅启动壁纸就会抢占微信/FaceTime 的设备。
         wv.uiDelegate = self
-        wv.setValue(false, forKey: "drawsBackground")          // 透明背景(失败也无妨)
+        if wv.responds(to: NSSelectorFromString("_setDrawsBackground:"))
+            || wv.responds(to: NSSelectorFromString("setDrawsBackground:")) {
+            wv.setValue(false, forKey: "drawsBackground")      // 透明背景(仅当该私密 setter 存在时调用)
+        }
         host.addSubview(wv)
         webView = wv
         frameRateObserver = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: UserDefaults.standard)
@@ -338,36 +374,56 @@ final class WebRenderer: NSObject, WallpaperRenderer, WKNavigationDelegate, WKUR
         // 审计修复(#7):登记为活跃 task;每次回调(didReceive/didFinish/didFail)前检查是否仍活跃,
         //   被 stop: 取消(或 renderer 已 stop)的 task 不再回调,避免 use-after-stop 崩溃。
         beginTask(urlSchemeTask)
-        guard let item = loadedItem, let url = urlSchemeTask.request.url, url.host == "wp",
-              let (fileData, mime) = Self.webResource(at: url, for: item) else {
+        guard let item = loadedItem, let url = urlSchemeTask.request.url, url.host == "wp" else {
             Log.write("WebRenderer.scheme: unavailable \(urlSchemeTask.request.url?.path ?? "")")
             if isTaskActive(urlSchemeTask) {
                 urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
             }
-            endTask(urlSchemeTask); return
+            endTask(urlSchemeTask)
+            return
         }
-        var headers = ["Content-Type": mime, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"]
-        var body = fileData
-        var status = 200
-        if mime.hasPrefix("video/") || mime.hasPrefix("audio/") {
-            headers["Accept-Ranges"] = "bytes"
-            if let range = Self.mediaRange(urlSchemeTask.request.value(forHTTPHeaderField: "Range"), count: fileData.count) {
-                status = range.isEmpty ? 416 : 206
-                headers["Content-Range"] = range.isEmpty ? "bytes */\(fileData.count)"
-                    : "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(fileData.count)"
-                body = fileData[range]
+        let taskID = ObjectIdentifier(urlSchemeTask)
+        let rangeHeader = urlSchemeTask.request.value(forHTTPHeaderField: "Range")
+        // 磁盘读取放到后台 ioQueue,避免大资源阻塞主线程;WKURLSchemeTask 回调严格回到主线程执行。
+        ioQueue.async { [weak self, weak webView] in
+            guard let self, self.isTaskIDActive(taskID) else { return }
+            let resource = Self.webResource(at: url, for: item)
+            DispatchQueue.main.async { [weak self, weak webView] in
+                guard let self else { return }
+                guard let webView, self.webView === webView, self.isTaskActive(urlSchemeTask) else {
+                    self.endTask(urlSchemeTask)
+                    return
+                }
+                guard let (fileData, mime) = resource else {
+                    Log.write("WebRenderer.scheme: unavailable \(url.path)")
+                    urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
+                    self.endTask(urlSchemeTask)
+                    return
+                }
+                var headers = ["Content-Type": mime, "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"]
+                var body = fileData
+                var status = 200
+                if mime.hasPrefix("video/") || mime.hasPrefix("audio/") {
+                    headers["Accept-Ranges"] = "bytes"
+                    if let range = Self.mediaRange(rangeHeader, count: fileData.count) {
+                        status = range.isEmpty ? 416 : 206
+                        headers["Content-Range"] = range.isEmpty ? "bytes */\(fileData.count)"
+                            : "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(fileData.count)"
+                        body = fileData[range]
+                    }
+                }
+                headers["Content-Length"] = String(body.count)
+                let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+                // 审计修复(#7):每步回调前确认 task 仍活跃,否则提前收尾不再触碰已取消的 task。
+                guard self.isTaskActive(urlSchemeTask) else { self.endTask(urlSchemeTask); return }
+                urlSchemeTask.didReceive(resp)
+                guard self.isTaskActive(urlSchemeTask) else { self.endTask(urlSchemeTask); return }
+                if !body.isEmpty { urlSchemeTask.didReceive(body) }
+                guard self.isTaskActive(urlSchemeTask) else { self.endTask(urlSchemeTask); return }
+                urlSchemeTask.didFinish()
+                self.endTask(urlSchemeTask)
             }
         }
-        headers["Content-Length"] = String(body.count)
-        let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
-        // 审计修复(#7):每步回调前确认 task 仍活跃,否则提前收尾不再触碰已取消的 task。
-        guard isTaskActive(urlSchemeTask) else { endTask(urlSchemeTask); return }
-        urlSchemeTask.didReceive(resp)
-        guard isTaskActive(urlSchemeTask) else { endTask(urlSchemeTask); return }
-        if !body.isEmpty { urlSchemeTask.didReceive(body) }
-        guard isTaskActive(urlSchemeTask) else { endTask(urlSchemeTask); return }
-        urlSchemeTask.didFinish()
-        endTask(urlSchemeTask)
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
@@ -430,6 +486,7 @@ final class WebRenderer: NSObject, WallpaperRenderer, WKNavigationDelegate, WKUR
         let resolved = file.standardizedFileURL.resolvingSymlinksInPath()
         guard resolved.pathComponents.count > rootParts.count,
               resolved.pathComponents.starts(with: rootParts),
+              (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
               let data = try? Data(contentsOf: resolved, options: .mappedIfSafe) else { return nil }
         return (data, mimeType(for: resolved))
     }

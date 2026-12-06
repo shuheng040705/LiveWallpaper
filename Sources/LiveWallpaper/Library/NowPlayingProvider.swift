@@ -72,9 +72,11 @@ final class NowPlayingProvider {
         withState { (_title, _artist, _playbackState, _position, _duration, _thumbnailPalette, _thumbnailRevision) }
     }
 
-    private typealias GetInfoFn = @convention(c) (DispatchQueue, @escaping ([String: Any]?) -> Void) -> Void
+    private typealias GetInfoFn = @convention(c) (DispatchQueue, @escaping @convention(block) (CFDictionary?) -> Void) -> Void
+    private let pollQueue = DispatchQueue(label: "com.a55555.livewallpaper.nowplaying", qos: .utility)
     private var getInfo: GetInfoFn?
     private var timer: Timer?
+    private var isRunning = false
     private var lastArtworkData: Data?
 
     /// 在主 runloop 启动轮询(实机 app 调;headless 渲染不调 → title 恒空 → 用自带 BGM)。
@@ -86,6 +88,7 @@ final class NowPlayingProvider {
             return
         }
         getInfo = unsafeBitCast(sym, to: GetInfoFn.self)
+        withState { isRunning = true }
         poll()
         let t = Timer(timeInterval: 3, repeats: true) { [weak self] _ in self?.poll() }
         RunLoop.main.add(t, forMode: .common)
@@ -93,9 +96,24 @@ final class NowPlayingProvider {
         Log.write("NowPlaying: MediaRemote 已启动轮询(3s)")
     }
 
+    /// 停止轮询并清理定时器和回调句柄。
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        getInfo = nil
+        withState {
+            isRunning = false
+            lastArtworkData = nil
+        }
+    }
+
     private func poll() {
-        getInfo?(DispatchQueue.main) { [weak self] info in
+        getInfo?(pollQueue) { [weak self] rawInfo in
             guard let self else { return }
+            let active = self.withState { self.isRunning }
+            guard active else { return }
+
+            let info = (rawInfo as NSDictionary?) as? [String: Any]
             let t = (info?["kMRMediaRemoteNowPlayingInfoTitle"] as? String) ?? ""
             let a = (info?["kMRMediaRemoteNowPlayingInfoArtist"] as? String) ?? ""
             let rate = (info?["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? NSNumber)?.doubleValue ?? 0
@@ -103,14 +121,18 @@ final class NowPlayingProvider {
             let duration = (info?["kMRMediaRemoteNowPlayingInfoDuration"] as? NSNumber)?.doubleValue ?? 0
             let artwork = info?["kMRMediaRemoteNowPlayingInfoArtworkData"] as? Data
             let state = (t.isEmpty && a.isEmpty) ? 0 : (rate > 0 ? 1 : 2)
-            // 调色板提取(可能较重)放在锁外先算好,锁内只做赋值,避免占着锁做像素处理阻塞渲染线程。
-            let artworkChanged = artwork != self.lastArtworkData
+            // 调色板提取放在后台 pollQueue + 锁外先算好,锁内只做赋值,避免阻塞主线程或渲染线程。
+            let previousArtwork = self.withState { self.lastArtworkData }
+            let artworkChanged = artwork != previousArtwork
             let newPalette: ThumbnailPalette? = artworkChanged
                 ? (artwork.flatMap(Self.extractPalette) ?? .missing) : nil
             var changedLog = false
             var revisionForLog = 0
             var paletteHasThumb = false
+            var stillRunning = false
             self.withState {
+                guard self.isRunning else { return }
+                stillRunning = true
                 if !t.isEmpty { self._everReceived = true }
                 changedLog = (t != self._title || a != self._artist || state != self._playbackState)
                 self._title = t
@@ -126,6 +148,7 @@ final class NowPlayingProvider {
                 revisionForLog = self._thumbnailRevision
                 paletteHasThumb = self._thumbnailPalette.hasThumbnail
             }
+            guard stillRunning else { return }
             if changedLog { Log.write("NowPlaying 系统: title='\(t)' artist='\(a)' state=\(state)") }
             if artworkChanged {
                 Log.write("NowPlaying 封面: available=\(paletteHasThumb) "
@@ -166,7 +189,19 @@ final class NowPlayingProvider {
         for index in stride(from: 0, to: pixels.count, by: 4) {
             let alpha = Int(pixels[index + 3])
             guard alpha >= 128 else { continue }
-            let r = Int(pixels[index]), g = Int(pixels[index + 1]), b = Int(pixels[index + 2])
+            let r: Int
+            let g: Int
+            let b: Int
+            if alpha == 255 {
+                r = Int(pixels[index])
+                g = Int(pixels[index + 1])
+                b = Int(pixels[index + 2])
+            } else {
+                // CGContext 使用 premultipliedLast，半透明像素需先反预乘恢复真实色值。
+                r = min(255, (Int(pixels[index]) * 255 + alpha / 2) / alpha)
+                g = min(255, (Int(pixels[index + 1]) * 255 + alpha / 2) / alpha)
+                b = min(255, (Int(pixels[index + 2]) * 255 + alpha / 2) / alpha)
+            }
             let key = (r >> 4) << 8 | (g >> 4) << 4 | (b >> 4)
             var bucket = histogram[key] ?? Bucket()
             bucket.count += 1

@@ -28,9 +28,13 @@ struct WallpaperProperty: Identifiable {
     /// 会触发 "Range requires lowerBound <= upperBound" 致整个 app 崩溃(打不开/黑屏)。
     /// 这里始终返回一个合法、非零宽的闭区间,任何脏数据都不再崩。
     var sliderRange: ClosedRange<Double> {
-        let lo = Swift.min(sliderMin, sliderMax)
-        var hi = Swift.max(sliderMin, sliderMax)
-        if !(hi > lo) { hi = lo + Swift.max(abs(sliderStep), 0.0001) }   // 零宽/相等 → 撑开一点
+        let minVal = sliderMin.isFinite ? sliderMin : 0
+        let maxVal = sliderMax.isFinite ? sliderMax : 1
+        let stepVal = sliderStep.isFinite ? abs(sliderStep) : 0.01
+        let lo = Swift.min(minVal, maxVal)
+        var hi = Swift.max(minVal, maxVal)
+        if !(hi > lo) { hi = lo + Swift.max(stepVal, 0.0001) }   // 零宽/相等 → 撑开一点
+        guard lo.isFinite, hi.isFinite, hi > lo else { return 0...1 }
         return lo...hi
     }
 
@@ -430,6 +434,11 @@ final class WallpaperPropertyStore: ObservableObject {
 
     /// 写入覆盖值。
     func setValue(_ value: WallpaperProperty.Value, forID id: String, propertyKey: String) {
+        writeValue(value, forID: id, propertyKey: propertyKey)
+        objectWillChange.send()   // 通知设置面板重算重读(色块/值即时刷新)
+    }
+
+    private func writeValue(_ value: WallpaperProperty.Value, forID id: String, propertyKey: String) {
         let key = storeKey(id, propertyKey)
         switch value {
         case .color(let c):
@@ -438,7 +447,6 @@ final class WallpaperPropertyStore: ObservableObject {
         case .number(let n): d.set(n, forKey: key)
         case .string(let s): d.set(s, forKey: key)
         }
-        objectWillChange.send()   // 通知设置面板重算重读(色块/值即时刷新)
     }
 
     /// 捕获当前所有可交互自定义属性（含未改动的 pkg 默认值），用于保存一个可完整复现的 WE 风格预设。
@@ -455,7 +463,7 @@ final class WallpaperPropertyStore: ObservableObject {
         let valid = Set(properties(forID: id, folderURL: folderURL).map(\.id))
         for (propertyKey, stored) in snapshot where valid.contains(propertyKey) {
             if let value = stored.value {
-                setValue(value, forID: id, propertyKey: propertyKey)
+                writeValue(value, forID: id, propertyKey: propertyKey)
             }
         }
         objectWillChange.send()
@@ -515,13 +523,20 @@ final class WallpaperPropertyStore: ObservableObject {
         return true   // 引用未知属性 → 不挡显示
     }
 
+    private static func formatNumber(_ n: Double) -> String {
+        guard n.isFinite, n >= Double(Int.min), n < Double(Int.max), let intVal = Int(exactly: n) else {
+            return "\(n)"
+        }
+        return String(intVal)
+    }
+
     private static func valueAsString(_ v: WallpaperProperty.Value) -> String {
         switch v {
         case .bool(let b): return b ? "true" : "false"
         case .number(let n):
             // 审计修复(#3):与 VecParse.unwrap 的条件求值统一 —— 整数值去掉无意义的 ".0"
             // (旧 "\(n)" 对 3.0 产 "3.0",而条件 RHS / combo 值常是 "3" → 比较失败)。非整数保留小数。
-            return (n == n.rounded()) ? String(Int(n)) : "\(n)"
+            return formatNumber(n)
         case .string(let s): return s
         case .color(let c):
             // 审计修复(#8):与 SceneModel.VecParse.unwrap 的 color 串形统一 —— 用
@@ -538,8 +553,7 @@ final class WallpaperPropertyStore: ObservableObject {
         if let n = v as? NSNumber {
             // Bool 也是 NSNumber:保持 true/false 原样,不走数值分支。
             if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue ? "true" : "false" }
-            let d = n.doubleValue
-            return (d == d.rounded()) ? String(Int(d)) : "\(d)"
+            return formatNumber(n.doubleValue)
         }
         return "\(v)"
     }

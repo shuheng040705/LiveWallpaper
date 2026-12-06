@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 /// 主界面 —— 仿 WaifuX 设计语言:深色玻璃拟态 + 顶部居中标签栏(首页 / 壁纸库 / 创意工坊)+ 右上设置齿轮,
 /// 首页大图轮播 + 横向货架,壁纸库用问候语 + 大标题 + 胶囊筛选 chips + 卡片网格。强制深色外观。
@@ -42,7 +43,8 @@ struct LibraryView: View {
         return .home
     }()
     @State private var search = ""
-    @State private var favVersion = 0
+    @State private var favorites: Set<String> = PreferencesStore.shared.favorites
+    @State private var downloadBackendAvailable = false
     @State private var settingsItemID: String?
     @State private var showSettings =
         WPEnv.vars["WP_PREVIEW_SETTINGS"] != nil   // 设置 sheet
@@ -87,10 +89,9 @@ struct LibraryView: View {
     private var ratingFilteredItems: [WallpaperItem] { library.items.filter(ratingOK) }
 
     private var filtered: [WallpaperItem] {
-        let fav = PreferencesStore.shared.favorites
         let matched = ratingFilteredItems.filter { item in
             (typeFilter == nil || item.type == typeFilter)
-            && (!favOnly || fav.contains(item.id))
+            && (!favOnly || favorites.contains(item.id))
             && (search.isEmpty || item.title.localizedCaseInsensitiveContains(search))
         }
         return sorted(matched)
@@ -141,11 +142,19 @@ struct LibraryView: View {
         .frame(minWidth: 1000, minHeight: 660)
         .preferredColorScheme(.dark)
         .onAppear {
+            favorites = PreferencesStore.shared.favorites
+            refreshDownloadBackendAvailability()
             if WPEnv.vars["WP_PREVIEW_PANEL"] != nil, settingsItemID == nil {
                 settingsItemID = filtered.first?.id
             }
             // 截图验证用:WP_PREVIEW_SETTINGS 时自动打开设置窗口。
             if showSettings { NotificationCenter.default.post(name: .showSettings, object: nil); showSettings = false }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshDownloadBackendAvailability()
+        }
+        .onChange(of: tab) { newTab in
+            if newTab == .home { refreshDownloadBackendAvailability() }
         }
         // UI 截图模式下库扫描可能晚于 onAppear 完成；首项出现时再打开一次侧栏，避免预览图漏掉面板。
         .onChange(of: filtered.first?.id) { _ in
@@ -170,7 +179,8 @@ struct LibraryView: View {
                         if let url = WorkshopWebAddress.detailURL(item.id) { openWorkshop(url) }
                     },
                     onUnsubscribe: WallpaperUninstallPolicy.isSteamWorkshopID(item.id) ? {
-                        actions.onUnsubscribe(item); favVersion += 1
+                        actions.onUnsubscribe(item)
+                        favorites = PreferencesStore.shared.favorites
                         withAnimation(.easeOut(duration: 0.22)) { self.settingsItemID = nil }
                     } : nil
                 )
@@ -269,13 +279,15 @@ struct LibraryView: View {
             // 也不低于 320(小窗仍有存在感)。hero 内用 .fit 显示整张壁纸,留白处由同图虚化补底。
             let heroH = min(geo.size.width * 9.0 / 16.0, max(320, geo.size.height * 0.62))
             let picks = workshopFeed.heroItems(6)
+            let libraryIDs = Set(library.items.map(\.id))
             ScrollView {
                 VStack(alignment: .leading, spacing: 26) {
                     if !picks.isEmpty {
                         // full-bleed 16:9 工坊 hero「6 张精选」轮播,铺到窗口最顶部(标签栏浮在其上)。
                         WorkshopHeroCarousel(items: picks,
                                              height: heroH,
-                                             inLibrary: { workshopInLibrary($0) },
+                                             backendAvailable: downloadBackendAvailable,
+                                             inLibrary: { libraryIDs.contains($0) },
                                              onDownload: { startWorkshopDownload($0) })
                     } else if workshopFeed.isLoadingAny {
                         workshopHeroPlaceholder(height: heroH)
@@ -289,31 +301,34 @@ struct LibraryView: View {
 
                     // 工坊「本周最热」「评分最高」「最新」货架(主内容)。
                     ForEach(WorkshopFeed.Sort.allCases, id: \.self) { sort in
-                        workshopShelf(sort)
+                        workshopShelf(sort, libraryIDs: libraryIDs)
                     }
                 }
                 .padding(.bottom, 30)
-                .id(favVersion)
             }
             .scrollIndicators(.hidden)
             .ignoresSafeArea(edges: .top)   // 让 hero 铺到窗口最顶部(标签栏浮于其上)
         }
-        .onAppear { workshopFeed.loadHome(limit: 18) }
+        .onAppear {
+            workshopFeed.loadHome(limit: 18)
+            refreshDownloadBackendAvailability()
+        }
     }
 
     /// 单条工坊货架(热门 / 最新):远程缩略卡片,可横向滚动;点击 → 跳工坊 tab 看详情/订阅。
     /// 加载中显示骨架;失败且无数据时给「重试」入口(不静默空白)。
     @ViewBuilder
-    private func workshopShelf(_ sort: WorkshopFeed.Sort) -> some View {
+    private func workshopShelf(_ sort: WorkshopFeed.Sort, libraryIDs: Set<String>) -> some View {
         let sec = workshopFeed.section(sort)
         if !sec.items.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 shelfHeader(sort)
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 16) {
+                    LazyHStack(spacing: 16) {
                         ForEach(sec.items) { item in
                             WorkshopCard(item: item,
-                                         inLibrary: workshopInLibrary(item.id),
+                                         inLibrary: libraryIDs.contains(item.id),
+                                         backendAvailable: downloadBackendAvailable,
                                          onDownload: { startWorkshopDownload(item) })
                                 .frame(width: 248)
                         }
@@ -454,12 +469,12 @@ struct LibraryView: View {
             }
             .padding(.horizontal, 26)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 16) {
+                LazyHStack(spacing: 16) {
                     ForEach(Array(recentItems.prefix(14))) { item in
                         WallpaperCard(item: item, isCurrent: item.id == currentID,
-                                      isFavorite: PreferencesStore.shared.isFavorite(item.id),
+                                      isFavorite: favorites.contains(item.id),
                                       onSelect: { selectAndConfigure(item) },
-                                      onToggleFavorite: { PreferencesStore.shared.toggleFavorite(item.id); favVersion += 1 })
+                                      onToggleFavorite: { toggleFavorite(item.id) })
                             .frame(width: 248)
                             .contextMenu { cardMenu(item) }
                     }
@@ -469,7 +484,16 @@ struct LibraryView: View {
         }
     }
 
-    private func workshopInLibrary(_ id: String) -> Bool {
+    private func toggleFavorite(_ id: String) {
+        PreferencesStore.shared.toggleFavorite(id)
+        favorites = PreferencesStore.shared.favorites
+    }
+
+    private func refreshDownloadBackendAvailability() {
+        downloadBackendAvailable = WorkshopDownloader.shared.isAnyDownloadBackendAvailable
+    }
+
+    private func workshopInLibraryOnAction(_ id: String) -> Bool {
         library.items.contains { $0.id == id } || LocalWallpaperProbe.isReady(
             at: PreferencesStore.shared.libraryRoot.appendingPathComponent(id, isDirectory: true)
         )
@@ -484,8 +508,10 @@ struct LibraryView: View {
     ///     同时 downloader.loginExpired 置位 → 工坊页/下载管理弹「重新登录」。匿名能下的老壁纸正常完成。
     private func startWorkshopDownload(_ item: WorkshopFeed.Item) {
         // 已在库:无需下载,点击不跳转(保持在首页)。
-        if workshopInLibrary(item.id) { return }
-        guard WorkshopDownloader.shared.isAnyDownloadBackendAvailable else {
+        if workshopInLibraryOnAction(item.id) { return }
+        let backendOK = WorkshopDownloader.shared.isAnyDownloadBackendAvailable
+        downloadBackendAvailable = backendOK
+        guard backendOK else {
             let alert = NSAlert()
             alert.messageText = "没有可用的 Steam 下载后端"
             alert.informativeText = "请先运行当前壁纸库对应的 CrossOver Steam，或在终端安装 SteamCMD：\nbrew install --cask steamcmd"
@@ -548,13 +574,12 @@ struct LibraryView: View {
                     LazyVGrid(columns: columns, spacing: 18) {
                         ForEach(filtered) { item in
                             WallpaperCard(item: item, isCurrent: item.id == currentID,
-                                          isFavorite: PreferencesStore.shared.isFavorite(item.id),
+                                          isFavorite: favorites.contains(item.id),
                                           onSelect: { selectAndConfigure(item) },
-                                          onToggleFavorite: { PreferencesStore.shared.toggleFavorite(item.id); favVersion += 1 })
+                                          onToggleFavorite: { toggleFavorite(item.id) })
                                 .contextMenu { cardMenu(item) }
                         }
                     }
-                    .id(favVersion)
                 }
             }
             .padding(.horizontal, 26).padding(.top, 10).padding(.bottom, 30)
@@ -668,10 +693,10 @@ struct LibraryView: View {
         Button { selectAndConfigure(item) } label: { Label("设为壁纸", systemImage: "play.fill") }
         Button { withAnimation(.easeOut(duration: 0.22)) { settingsItemID = item.id } } label: { Label("壁纸设置…", systemImage: "slider.horizontal.3") }
         Button {
-            PreferencesStore.shared.toggleFavorite(item.id); favVersion += 1
+            toggleFavorite(item.id)
         } label: {
-            Label(PreferencesStore.shared.isFavorite(item.id) ? "取消收藏" : "收藏",
-                  systemImage: PreferencesStore.shared.isFavorite(item.id) ? "heart.slash" : "heart")
+            Label(favorites.contains(item.id) ? "取消收藏" : "收藏",
+                  systemImage: favorites.contains(item.id) ? "heart.slash" : "heart")
         }
         Button { NSWorkspace.shared.activateFileViewerSelecting([item.folderURL]) } label: { Label("在访达中显示", systemImage: "folder") }
         Divider()
@@ -680,7 +705,7 @@ struct LibraryView: View {
                 // 删除动作不再弹确认框；右键即执行。Steam 工坊项目仍由 onUnsubscribe
                 // 先同步退订，成功后再清理本地文件，失败时保留本地壁纸。
                 actions.onUnsubscribe(item)
-                favVersion += 1
+                favorites = PreferencesStore.shared.favorites
             } label: {
                 Label("卸载（同时同步订阅）", systemImage: "trash")
             }
@@ -688,7 +713,7 @@ struct LibraryView: View {
             Button(role: .destructive) {
                 // 本地壁纸右键直接移入废纸篓，不再打断操作询问。
                 actions.onDelete(item)
-                favVersion += 1
+                favorites = PreferencesStore.shared.favorites
             } label: {
                 Label("卸载本地壁纸", systemImage: "trash")
             }
@@ -755,12 +780,11 @@ extension View {
 struct WorkshopHeroCarousel: View {
     let items: [WorkshopFeed.Item]
     var height: CGFloat
+    var backendAvailable: Bool = true
     var inLibrary: (String) -> Bool
     var onDownload: (WorkshopFeed.Item) -> Void
 
     @State private var index = 0
-    // 自动轮播:每 6 秒前进一张(用户点选缩略图会切到该张,计时继续)。
-    private let autoAdvance = Timer.publish(every: 6, on: .main, in: .common).autoconnect()
 
     private var current: WorkshopFeed.Item { items[min(index, items.count - 1)] }
 
@@ -769,6 +793,7 @@ struct WorkshopHeroCarousel: View {
             // 大图区:当前精选(按 id 切换 → 干净换图 + 渐隐过渡)。完整 16:9 + 玻璃 + 直接下载全在 WorkshopHero。
             WorkshopHero(item: current,
                          inLibrary: inLibrary(current.id),
+                         backendAvailable: backendAvailable,
                          height: height,
                          onDownload: { onDownload(current) })
                 .id(current.id)
@@ -785,9 +810,18 @@ struct WorkshopHeroCarousel: View {
         .frame(maxWidth: .infinity)
         .frame(height: height)
         .clipped()
-        .onReceive(autoAdvance) { _ in
+        // 自动轮播:每 6 秒前进一张(使用 .task(id: items.count)，父视图 body 重算不会重建定时器)。
+        .task(id: items.count) {
             guard items.count > 1 else { return }
-            withAnimation(.easeInOut(duration: 0.45)) { index = (index + 1) % items.count }
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: 6_000_000_000)
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled, items.count > 1 else { break }
+                withAnimation(.easeInOut(duration: 0.45)) { index = (index + 1) % items.count }
+            }
         }
         .onChange(of: items.count) { _ in if index >= items.count { index = 0 } }
     }
@@ -858,6 +892,7 @@ struct HeroThumbChip: View {
 struct WorkshopHero: View {
     let item: WorkshopFeed.Item
     var inLibrary: Bool
+    var backendAvailable: Bool = true
     var height: CGFloat
     var onDownload: () -> Void
 
@@ -960,8 +995,8 @@ struct WorkshopHero: View {
                 heroPill("下载", icon: "arrow.down.circle.fill", bg: AnyShapeStyle(Color.accentColor))
             }
             .buttonStyle(.plain)
-            .disabled(!downloader.isAnyDownloadBackendAvailable)
-            .help(downloader.isAnyDownloadBackendAvailable
+            .disabled(!backendAvailable)
+            .help(backendAvailable
                   ? "优先使用 Steam 客户端，必要时回退 SteamCMD"
                   : "未运行对应 Steam 客户端，且未安装 SteamCMD")
         }
@@ -975,14 +1010,6 @@ struct WorkshopHero: View {
             .overlay(Capsule().strokeBorder(.white.opacity(0.16)))
             .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
     }
-}
-
-func sizeText(_ bytes: Int64) -> String {
-    if bytes <= 0 { return "—" }
-    let mb = Double(bytes) / 1_048_576
-    if mb >= 1024 { return String(format: "%.1f GB", mb / 1024) }
-    if mb >= 1 { return String(format: "%.0f MB", mb) }
-    return String(format: "%.0f KB", Double(bytes) / 1024)
 }
 
 /// 占位空态。
@@ -1137,6 +1164,7 @@ struct WallpaperCard: View {
 struct WorkshopCard: View {
     let item: WorkshopFeed.Item
     var inLibrary: Bool
+    var backendAvailable: Bool = true
     var onDownload: () -> Void
 
     @ObservedObject private var downloader = WorkshopDownloader.shared
@@ -1259,7 +1287,7 @@ struct WorkshopCard: View {
         if inLibrary { return "已在壁纸库中" }
         if isDownloading { return job?.compactStatus ?? "下载中…" }
         if let r = failedReason { return "下载失败:\(r)(点击重试)" }
-        return downloader.isAnyDownloadBackendAvailable
+        return backendAvailable
             ? "点击订阅并下载到壁纸库"
             : "未运行对应 Steam 客户端，且未安装 SteamCMD"
     }

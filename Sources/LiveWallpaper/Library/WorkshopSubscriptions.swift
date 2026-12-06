@@ -28,7 +28,9 @@ final class WorkshopSubscriptions: ObservableObject {
                 subscribe: SteamSubscription.subscribe, unsubscribe: SteamSubscription.unsubscribe,
                 authorize: { id, completion in
                     SteamWebSession.shared.clearAuthenticationCookies {
-                        SteamWebLoginWindowController.shared.authorize(workshopID: id, completion: completion)
+                        Task { @MainActor in
+                            SteamWebLoginWindowController.shared.authorize(workshopID: id, completion: completion)
+                        }
                     }
                 },
                 download: { item in

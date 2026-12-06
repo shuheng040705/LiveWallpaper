@@ -77,12 +77,21 @@ enum SteamSubscriptions {
         if let override = PreferencesStore.shared.steamDataPath, !override.isEmpty {
             roots.append(URL(fileURLWithPath: override))
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
         roots.append(home.appendingPathComponent("Library/Application Support/Steam"))
-        // CrossOver/Wine 版 Steam(本机游戏走这条)。
-        let cx = home.appendingPathComponent("Library/Application Support/CrossOver/Bottles/Steam/drive_c/Program Files (x86)/Steam")
-        roots.append(cx)
-        return roots.filter { FileManager.default.fileExists(atPath: $0.path) }
+        // CrossOver/Wine 版 Steam：优先 "Steam" bottle，并扫描 Bottles 下全部 bottle。
+        let bottlesDir = home.appendingPathComponent("Library/Application Support/CrossOver/Bottles", isDirectory: true)
+        roots.append(bottlesDir.appendingPathComponent("Steam/drive_c/Program Files (x86)/Steam"))
+        if let bottles = try? fm.contentsOfDirectory(
+            at: bottlesDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        ) {
+            for bottle in bottles.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                guard bottle.lastPathComponent != "Steam" else { continue }
+                roots.append(bottle.appendingPathComponent("drive_c/Program Files (x86)/Steam"))
+            }
+        }
+        return roots.filter { fm.fileExists(atPath: $0.path) }
     }
 
     /// 从 loginusers.vdf 取「最近登录」用户的 SteamID64;无则 nil。

@@ -10,16 +10,33 @@ enum DesktopIcons {
     }
 
     static func setVisible(_ visible: Bool) {
-        let task = Process()
-        task.launchPath = "/usr/bin/defaults"
-        task.arguments = ["write", "com.apple.finder", "CreateDesktop", "-bool", visible ? "true" : "false"]
-        try? task.run()
-        task.waitUntilExit()
-        // 重启 Finder 使其生效。
-        let killer = Process()
-        killer.launchPath = "/usr/bin/killall"
-        killer.arguments = ["Finder"]
-        try? killer.run()
-        Log.write("DesktopIcons: setVisible(\(visible))")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+            task.arguments = ["write", "com.apple.finder", "CreateDesktop", "-bool", visible ? "true" : "false"]
+            do {
+                try task.run()
+                task.waitUntilExit()
+            } catch {
+                Log.write("DesktopIcons: defaults write failed: \(error.localizedDescription)")
+                return
+            }
+            guard task.terminationStatus == 0 else {
+                Log.write("DesktopIcons: defaults write exited with status \(task.terminationStatus)")
+                return
+            }
+            // 重启 Finder 使其生效。
+            let killer = Process()
+            killer.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+            killer.arguments = ["Finder"]
+            do {
+                try killer.run()
+                killer.waitUntilExit()
+            } catch {
+                Log.write("DesktopIcons: killall Finder failed: \(error.localizedDescription)")
+                return
+            }
+            Log.write("DesktopIcons: setVisible(\(visible))")
+        }
     }
 }

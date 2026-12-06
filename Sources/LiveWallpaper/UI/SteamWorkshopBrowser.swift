@@ -19,7 +19,7 @@ final class SteamWorkshopBrowser: NSObject, ObservableObject, WKNavigationDelega
     private var failedURL: URL?
     private var navigation: WKNavigation?
     private var requestedLogout = false
-    private var recoveryCompletion: CheckedContinuation<Bool, Never>?
+    private var recoveryCompletions: [CheckedContinuation<Bool, Never>] = []
     private var recoveryTimeout: Task<Void, Never>?
     private var pendingOpen: URL?
     private var preloadingHome = false
@@ -47,7 +47,10 @@ final class SteamWorkshopBrowser: NSObject, ObservableObject, WKNavigationDelega
     /// User navigation takes precedence, including during a background attempt.
     func loadForSessionRecovery() async -> Bool {
         await withCheckedContinuation { continuation in
-            recoveryCompletion = continuation
+            let alreadyRecovering = !recoveryCompletions.isEmpty
+            recoveryCompletions.append(continuation)
+            guard !alreadyRecovering else { return }
+            recoveryTimeout?.cancel()
             recoveryTimeout = Task { @MainActor [weak self] in
                 do { try await Task.sleep(nanoseconds: 8_000_000_000) } catch { return }
                 self?.preloadTimedOut = true
@@ -70,9 +73,11 @@ final class SteamWorkshopBrowser: NSObject, ObservableObject, WKNavigationDelega
     private func finishRecovery(_ loaded: Bool) {
         recoveryTimeout?.cancel()
         recoveryTimeout = nil
-        let waiter = recoveryCompletion
-        recoveryCompletion = nil
-        waiter?.resume(returning: loaded)
+        let waiters = recoveryCompletions
+        recoveryCompletions.removeAll()
+        for waiter in waiters {
+            waiter.resume(returning: loaded)
+        }
     }
 
     func openIfNeeded() {
