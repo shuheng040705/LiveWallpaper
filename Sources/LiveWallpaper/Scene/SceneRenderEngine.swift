@@ -280,6 +280,7 @@ private struct GPULayer {
     var rawSizePx: SIMD2<Float> = SIMD2(1, 1)   // **未缩放**原始 size(lwe CImage.cpp:239 m_size);composelayer 自有 FBO 用它(:278-283),scale 只作用于 quad 几何。sizePx=size×scale 仅用于 quad/mvp。
     var opaqueRect: SIMD4<Float> = SIMD4(0, 0, 1, 1)  // 贴图不透明内容包围盒(uv [u0,v0,u1,v1]);自适应判大图层真实内容是否探进 cover 裁切区
     var opaqueSolid: Float = 1                         // 包围盒内实心占比(alpha>200);区分密实主体(角色)vs 稀薄大气层(云/雾)
+    var disabledScriptEffects: Set<String> = []
     var video: VideoTexture? = nil   // 视频纹理(动态贴图);非 nil 时每帧刷新 texture
     var effects: [LayerEffect] = []  // 图层后处理效果链
     var text: TextLayerState? = nil  // 文本图层(时钟/日期);非 nil 时按秒刷新纹理
@@ -1219,6 +1220,7 @@ final class SceneRenderEngine {
                 // 屏幕族正交 / 3D 族透视)。WP_NO_3D_HUD=1 退回只渲 3D 模型(早返回)。
                 if WPEnv.vars["WP_NO_3D_HUD"] != nil {
                     layers = []; particleGroups = []; postChain = []
+                    videoIndices = []; hasVideo = false
                     return
                 }
             }
@@ -1250,12 +1252,23 @@ final class SceneRenderEngine {
             if let h = nsl2DHost { Log.write("NSL2D host: \(h.libraryOK ? "library OK, \(h.registered) layer scripts" : "no NSL library")") }
         }
         let usesBones = document.layers.contains(where: \.usesBoneScript) || document.logicScripts.contains(where: \.usesBones)
+        var startupModels: [Int: String] = [:]
+        for script in document.logicScripts where script.createsVideoCopies {
+            script.setSceneLayers(document.scriptLayerDefs)
+            script.setUserProperties(document.scriptUserProperties)
+            for layer in document.layers {
+                script.setHiddenEffects(layer.effects.filter(\.initiallyHidden).map(\.scriptName), layerID: layer.id)
+            }
+            startupModels.merge(script.selectStartupVideoModels()) { first, _ in first }
+        }
         var result: [GPULayer] = []
         for layer in document.layers {
-            // 缺口B:有 visibleScript 的层即使静态 visible=false 也要建(否则脚本永远点不亮);
-            // 其每帧由脚本决定显隐(绘制门控 layers[i].visible)。无脚本的静态隐藏层仍跳过(零变化)。
-            // 跨层 FBO 生产层(compositeProducerIds)即使无脚本静态隐藏也建(见上)。
-            guard layer.visible || layer.visibleScript != nil || layer.ownsCursorCallbacks || compositeProducerIds.contains(layer.id) else { continue }
+            // Script targets need a slot even before their first visible frame.
+            // An explicitly hidden parent still gates its children.
+            guard layer.visible || layer.visibleScript != nil || layer.ownsCursorCallbacks ||
+                  compositeProducerIds.contains(layer.id) ||
+                  (layer.ancestorVisible && document.scriptTargets.includes(id: layer.id, name: layer.name))
+            else { continue }
 
             let tex: MTLTexture
             var texFlags: TexFlags? = nil   // 图层贴图的真实 WE flags(驱动主 pass + 特效 g_Texture0 采样器)
@@ -1384,7 +1397,7 @@ final class SceneRenderEngine {
                 tex = t
             } else {
                 guard let texPath = layer.texturePath,
-                      let blob = source.data(for: texPath),
+                      let blob = source.textureData(for: texPath),
                       let decodedWF = TexDecoder.decodeFirstMipWithFlags(blob) else {
                     Log.write("scene: tex decode failed for \(layer.texturePath ?? "nil")")
                     addLoadGap("图层「\(layer.name)」贴图缺失/解码失败:\((layer.texturePath as NSString?)?.lastPathComponent ?? "?")")
@@ -1395,14 +1408,28 @@ final class SceneRenderEngine {
                 let ob = Self.opaqueBounds(decoded); opaqueR = ob.rect; opaqueSolidR = ob.solidFrac  // 不透明内容范围+实心占比
                 if case .video(let mp4) = decoded {
                     // 视频纹理:先用首帧建静态兜底,再尝试建逐帧播放器。
-                    guard let frame = VideoFrame.firstFrameRGBA8(mp4),
+                    var stream = mp4
+                    var firstFrame: (pixels: [UInt8], width: Int, height: Int)?
+                    if let model = startupModels[layer.id], !layer.visible,
+                       let alt = SceneDocument.videoVariant(model, source: source), alt != texPath,
+                       let bytes = source.textureData(for: alt),
+                       case let .video(other)? = TexDecoder.decodeFirstMip(bytes) {
+                        if let frame = VideoFrame.firstFrameRGBA8(other) {
+                            firstFrame = frame
+                            stream = other
+                            Log.write("scene: selected video variant \(alt)")
+                        } else {
+                            Log.write("scene: unsupported video variant \(alt), using original texture")
+                        }
+                    }
+                    guard let frame = firstFrame ?? VideoFrame.firstFrameRGBA8(mp4),
                           let fallback = makeTexture(.rgba8(pixels: frame.pixels, width: frame.width, height: frame.height), loader: loader) else {
                         Log.write("scene: video first-frame failed for \(texPath)")
                         addLoadGap("图层「\(layer.name)」视频首帧抓取失败:\((texPath as NSString).lastPathComponent)")
                         continue
                     }
                     tex = fallback
-                    videoTex = VideoTexture(data: mp4, device: device, fallback: fallback)
+                    videoTex = VideoTexture(data: stream, device: device, fallback: fallback, visible: layer.visible || compositeProducerIds.contains(layer.id))
                     if videoTex == nil { Log.write("scene: video playback init failed, static first-frame for \(texPath)") }
                 } else if let t = makeTexture(decoded, loader: loader) {
                     tex = t
@@ -1834,7 +1861,7 @@ final class SceneRenderEngine {
                 }
                 // 眼睛层:采样贴图标记「虹膜色」顶点(浅塌缩眼 eyeOcclude 顶点级清残留用,识别侧脸单眼上下两块虹膜)。
                 //   非眼 puppet 也算但 shallowType 不命中=不用(无害)。一次性解码,加载期可接受。
-                if let tp = layer.texturePath, let tblob = source.data(for: tp),
+                if let tp = layer.texturePath, let tblob = source.textureData(for: tp),
                    let tdec = TexDecoder.decodeFirstMipWithFlags(tblob) {
                     var srgba: (px: [UInt8], w: Int, h: Int)? = nil
                     switch tdec.tex {
@@ -2169,6 +2196,7 @@ final class SceneRenderEngine {
                 Log.write("attach-anim-follow: \(layer.name) @\(layer.attachment ?? "?") parentAnim=\(pAnim) rate=\(layer.parentAnimRate) anchorLocal=(\(Int(anchorLocal.x)),\(Int(anchorLocal.y)))")
             }
             // 缺口B/D:visible/alpha/color 脚本 + 初始显隐(静态值作脚本失败回退)。
+            result[result.count - 1].disabledScriptEffects = Set(effs.filter(\.initiallyHidden).map(\.scriptName))
             result[result.count - 1].visible = layer.visible
             result[result.count - 1].ancestorVisible = layer.ancestorVisible
             result[result.count - 1].visibleScript = layer.visibleScript
@@ -2286,7 +2314,9 @@ final class SceneRenderEngine {
         // Camera Parallax 开启时既可能移动普通图层，也可能只驱动 depthparallax 等 shader；
         // 即使 amount=0 / 普通层 depth=0，也必须继续更新 g_ParallaxPosition。
         hasParallax = document.cameraParallax
-        hasVideo = result.contains { $0.video != nil }
+        videoIndices = result.indices.filter { result[$0].video != nil }
+        hasVideo = !videoIndices.isEmpty
+        hasFieldAnimation = result.contains { $0.visibleScript != nil || $0.alphaScript != nil || $0.colorScript != nil }
         hasEffects = result.contains { !$0.effects.isEmpty }
         hasText = result.contains { $0.text != nil }
         hasScaleScript = result.contains { $0.scaleScript != nil }
@@ -2653,8 +2683,15 @@ final class SceneRenderEngine {
             //    引擎每帧主动跑其 update()(见 update() 跨层读回段)。
             logicScripts = document.logicScripts
             for s in logicScripts { collect(s) }
+            func collectEffects(_ effects: [LayerEffect]) {
+                for effect in effects {
+                    for pass in effect.weScriptsPerPass { for script in pass.values { collect(script) } }
+                }
+            }
+            collectEffects(postChain)
             // ② 普通渲染层所有可挂脚本的字段。getParent 常见于 scale/origin，不能只扫 visible。
             for i in layers.indices {
+                collectEffects(layers[i].effects)
                 collect(layers[i].scaleScript)
                 collect(layers[i].originScript)
                 collect(layers[i].angleScript)
@@ -2670,6 +2707,13 @@ final class SceneRenderEngine {
                 let changed = document.changedUserPropertyNames   // 用户改过(≠pkg默认)的属性名(如 dock/newproperty10)
                 for s in crossLayerScripts {
                     s.setSceneLayers(document.scriptLayerDefs)
+                    s.setUserProperties(document.scriptUserProperties)
+                    for layer in layers {
+                        if !layer.disabledScriptEffects.isEmpty {
+                            s.setHiddenEffects(Array(layer.disabledScriptEffects), layerID: layer.id)
+                        }
+                        if s.usesVideoTextures, let video = layer.video { s.bindVideo(video, layerID: layer.id) }
+                    }
                     s.applyUserProperties(changed)   // 首帧派发变更(无导出此函数 → no-op)
                 }
                 Log.write("xlayer: \(crossLayerScripts.count) controller(s) (\(logicScripts.count) logic-layer); \(document.scriptLayerDefs.count) scene objects / \(layerIndexById.count) render targets; changed=\(changed)")
@@ -2765,7 +2809,7 @@ final class SceneRenderEngine {
     /// hasInstancedBars / has3DScene(音频条、太阳系轨道在鼠标静止时冻结),而 puppet 蒙皮动画
     /// (眨眼/摆动/MDLA)两份清单都漏(纯 puppet 壁纸连显示链都不起)。共用一份后不可能再漂移。
     var hasContinuousAnimation: Bool {
-        !particleGroups.isEmpty || hasVideo || hasEffects || hasText
+        !particleGroups.isEmpty || hasVideo || hasEffects || hasText || hasFieldAnimation || !logicScripts.isEmpty
             || hasScaleScript || hasOriginScript || hasAngleScript || hasAudioBars
             || hasInstancedBars || hasCursorRipple || has3DScene || hasKeyframeAnim || hasCameraAnim
             || hasPuppetAnim || !boneLayerIndices.isEmpty || needsDesktopInput
@@ -2779,6 +2823,9 @@ final class SceneRenderEngine {
     private var hasAngleScript = false
     /// 是否含视频纹理图层(决定要不要起动画循环)。
     private var hasVideo = false
+    private var videoIndices: [Int] = []
+    private var hasFieldAnimation = false
+    private let traceVideo = WPEnv.vars["WP_DBG_VIDEO"] != nil
     /// 当前动画时间(秒),供 effect shader 使用。
     private var currentTime: Float = 0
     /// 当前光标位置,归一化 [0,1](x 右,y **向上**=屏幕底为 0)。喂 WE 交互特效的
@@ -3132,6 +3179,43 @@ final class SceneRenderEngine {
         }
     }
 
+    /// Sample all active players at the same host instant.
+    private func updateVideoTextures() {
+        var active: [Int] = []
+        for i in videoIndices {
+            let visible = layers[i].visible || compositeProducerLayerIds.contains(layers[i].id)
+            layers[i].video?.setVisible(visible)
+            if visible { active.append(i) }
+        }
+        let host = CACurrentMediaTime()
+        if active.count < 2 {
+            if let i = active.first, let video = layers[i].video {
+                layers[i].texture = video.currentTexture(at: host)
+            }
+            return
+        }
+        if traceVideo {
+            for i in active {
+                for fx in layers[i].effects where fx.hasScriptBindings && !layers[i].disabledScriptEffects.contains(fx.scriptName) {
+                    let scalars = fx.weParams.compactMapValues { Double($0) }
+                    Log.write(String(format: "video-fx host=%.6f ", host) + "name=\(fx.weName) params=\(scalars)")
+                }
+            }
+        }
+        var clocks: [VideoSampleClock] = []
+        for i in active {
+            guard let video = layers[i].video else { continue }
+            let clock = video.sampleClock(at: host)
+            let reference = clocks.first { $0.canShareTime(with: clock) }
+            if reference == nil { clocks.append(clock) }
+            layers[i].texture = video.currentTexture(at: host, mediaTime: reference?.seconds)
+            if traceVideo, let pts = video.displayedTime {
+                Log.write(String(format: "video-frame host=%.6f id=%d clock=%.6f pts=%.6f matched=%d",
+                                 host, layers[i].id, clock.seconds, pts, reference == nil ? 0 : 1))
+            }
+        }
+    }
+
     /// 暂停/恢复所有视频纹理 + 壁纸音频(省电:窗口隐藏、电池模式等)。
     func pauseVideos() { for l in layers { l.video?.pause() }; audioPlayback.pause() }
     func resumeVideos() { for l in layers { l.video?.resume() }; audioPlayback.resume() }
@@ -3252,6 +3336,13 @@ final class SceneRenderEngine {
     /// 视差位移 = 鼠标影响 × 每层 parallaxDepth(WE 鼠标驱动、静止归中,无自动漂移)。camerashake 不渲染(对齐 lwe)。
     func update(time: Double, mouseNorm: SIMD2<Float>, cameraParallaxEnabled: Bool = true) {
         guard !layers.isEmpty || !particleGroups.isEmpty || has3DScene else { return }
+        // All SceneScript contexts use the same local minute across a day/night boundary.
+        WEScript.$frameDate.withValue(WEScript.frameDate ?? Date()) {
+            updateFrame(time: time, mouseNorm: mouseNorm, cameraParallaxEnabled: cameraParallaxEnabled)
+        }
+    }
+
+    private func updateFrame(time: Double, mouseNorm: SIMD2<Float>, cameraParallaxEnabled: Bool) {
         let _perfUpdateT0 = perfNow()
         let _perfSkinSnapshot = perfSkin, _perfPartSnapshot = perfPart   // WP_PERF:本帧 skin/part 增量基线
         // 审计修复#2:在 update 起点推进缓冲轮换索引,保证本帧的写(update 末尾)与读(随后 encode)
@@ -3494,8 +3585,14 @@ final class SceneRenderEngine {
                 postChain[postIndex].applyKeyframeAnimations(at: t)
             }
         }
+        // Update each controller once, before reading its shared values in any pass.
+        var controllerSnapshots: [String] = []
+        for script in logicScripts {
+            _ = script.runBool(current: true, simTime: time, frametime: dt)
+            if script.usesShared { controllerSnapshots.append(script.sharedJSON()) }
+        }
         for postIndex in postChain.indices where postChain[postIndex].hasScriptBindings {
-            postChain[postIndex].applyScriptBindings(at: time, frametime: dt, sharedSnapshots: [])
+            postChain[postIndex].applyScriptBindings(at: time, frametime: dt, sharedSnapshots: controllerSnapshots)
         }
         var ancestorTransformCache: [
             Int: (origin: SIMD3<Float>, scale: SIMD3<Float>, angle: Float)
@@ -3795,15 +3892,12 @@ final class SceneRenderEngine {
                     layers[i].barMVPs = []   // 脚本失败/异常 → 本帧不画条(回退,不崩)
                 }
             }
-            // 视频纹理:每帧拉取当前帧替换图层纹理。
-            if let vt = layers[i].video {
-                layers[i].texture = vt.currentTexture()
-            }
+
             // WE 同一对象的字段脚本共享 BindScriptContext。当前架构每个字段独立 JSContext，因此把已运行
             // 的对象脚本 shared 合并注入 effect constant 脚本，再逐 pass 求值。Dock 背板 insideAlpha
             // 正是 visible 控制器写 shared.dockAlpha、frame_builder 常量脚本读取它。
             if layers[i].effects.contains(where: \.hasScriptBindings) {
-                var snapshots: [String] = []
+                var snapshots: [String] = controllerSnapshots
                 let scripts: [WEScript?] = [
                     layers[i].visibleScript, layers[i].alphaScript, layers[i].colorScript,
                     layers[i].originScript, layers[i].angleScript, layers[i].scaleScript,
@@ -3868,9 +3962,6 @@ final class SceneRenderEngine {
             //   WP_NO_XLAYER_TRANSFORM=1 退回「只 visible/alpha」(诊断:控制器写的变换坐标若与某壁纸口径不符可关)。
             let applyTransform = WPEnv.vars["WP_NO_XLAYER_TRANSFORM"] == nil
             let dbg = WPEnv.vars["WP_DBG_XLAYER"] != nil
-            // 无 image 容器上的逻辑控制器(Dock 主控)不在 layers[] → 此处主动跑其 update()(void;触发
-            //   thisScene.getLayer(name).visible/alpha=… 副作用)。runBool 兼跑首帧 init + intervals。
-            for s in logicScripts { _ = s.runBool(current: true, simTime: time, frametime: dt) }
             for s in crossLayerScripts {
                 let writes = s.readLayerWrites()
                 if dbg, !writes.isEmpty {
@@ -3886,6 +3977,10 @@ final class SceneRenderEngine {
                 for (id, w) in writes {
                     guard let ti = layerIndexById[id] else { continue }
                     if let v = w.visible { layers[ti].visible = v && layers[ti].ancestorVisible }
+                    for (name, enabled) in w.effects {
+                        if enabled { layers[ti].disabledScriptEffects.remove(name) }
+                        else { layers[ti].disabledScriptEffects.insert(name) }
+                    }
                     if let a = w.alpha, a.isFinite { layers[ti].color.w = a }   // Dock 图标透明度淡入淡出
                     if applyTransform {
                         if let c = w.color { layers[ti].color = SIMD4(c.x, c.y, c.z, layers[ti].color.w) }
@@ -3911,6 +4006,8 @@ final class SceneRenderEngine {
                 if !dockState.isEmpty { Log.write("xlayer APPLIED: \(dockState)") }
             }
         }
+
+        if hasVideo { updateVideoTextures() }
 
         // 音频频谱条:不再在 CPU 重画纹理 —— 底纹理恒为透明画布,真 WE Simple_Audio_Bars shader
         // 每帧在 runLayerEffects 里据 currentAudio16(64 段)把条画上(+ perspective 透视),见下。
@@ -4983,6 +5080,10 @@ final class SceneRenderEngine {
         }
         for i in order where layers[i].useWE || layers[i].audioBars != nil {
             if skipFrameBufferInput && layers[i].frameBufferInput { continue }
+            if layers[i].video != nil && !layers[i].visible && !compositeProducerLayerIds.contains(layers[i].id) {
+                layers[i].effectedTexture = nil
+                continue
+            }
             computeLayerEffect(i, sceneInput: nil, commandBuffer: cmd)
         }
     }
@@ -5183,6 +5284,11 @@ final class SceneRenderEngine {
     /// A 路径传入累积到该层之下的持久 lweSceneFBO(忠实对齐 lwe 读 _rt_FullFrameBuffer)。
     private func computeLayerEffect(_ i: Int, sceneInput: MTLTexture?, commandBuffer cmd: MTLCommandBuffer) {
         guard let we = weEffects else { return }
+        if layers[i].video != nil, !layers[i].disabledScriptEffects.isEmpty,
+           layers[i].effects.allSatisfy({ layers[i].disabledScriptEffects.contains($0.scriptName) }) {
+            layers[i].effectedTexture = nil
+            return
+        }
             var current = layers[i].puppetBaseTexture ?? layers[i].texture
             // composelayer/_rt_FullFrameBuffer:特效链输入 = 该层之下已合成的整帧场景(照 WE FBOProvider 取场景主 FBO)。
             // **忠实移植 lwe(CImage.cpp:785-853 + composelayer.vert/.frag,逐行核对)**:composelayer 的材质贴图
@@ -5237,6 +5343,7 @@ final class SceneRenderEngine {
             // Puppet 首遍已经生成标准 local-FBO 纹理，采样应 clamp+linear；只有原始贴图输入沿用 .tex flags。
             var primaryFlags: TexFlags? = layers[i].puppetBaseTexture == nil ? layers[i].texFlags : nil
             for (ei, eff) in layers[i].effects.enumerated() {
+                if layers[i].disabledScriptEffects.contains(eff.scriptName) { continue }
                 // 特效链一次性诊断日志(每层×特效只打一行,不刷屏):处置结果落 /tmp/livewallpaper.log,
                 // 供「用日志判断特效有没有跑」(用户方针:日志优先,截图兜底)。
                 let diagKey = "\(layers[i].id)#\(ei)#\(eff.weName)"
@@ -7400,6 +7507,7 @@ final class SceneRenderEngine {
     }
 
     var layerCount: Int { layers.count }
+    func layerVisibility(id: Int) -> Bool? { layers.first { $0.id == id }?.visible }
 
     // MARK: - Shader
 

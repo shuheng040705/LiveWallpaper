@@ -3,12 +3,41 @@ import AVFoundation
 import Metal
 import CoreVideo
 
+/// SceneScript controls media transport independently of system sleep and layer visibility.
+protocol SceneVideoPlayback: AnyObject {
+    var duration: Double { get }
+    var currentTime: Double { get }
+    var isPlaying: Bool { get }
+    var playbackRate: Double { get set }
+    func seek(seconds: Double)
+    func setPlaying(_ enabled: Bool)
+}
+
+/// A controller first aligns the players by seeking and trimming their rates.
+/// Once clocks are within half a source frame, sample the same media timestamp.
+/// Independent loops, intentional offsets and rate changes must remain independent.
+struct VideoSampleClock {
+    let seconds: Double
+    let duration: Double
+    let frame: Double
+    let rate: Float
+    let sought: Bool
+
+    func canShareTime(with other: Self) -> Bool {
+        guard sought || other.sought, rate > 0, rate == other.rate,
+              frame.isFinite, frame > 0, abs(frame - other.frame) < 0.00001,
+              duration > 0, other.duration > 0, abs(duration - other.duration) < frame / 2,
+              seconds >= 0, other.seconds >= 0 else { return false }
+        return abs(seconds - other.seconds) <= frame / 2
+    }
+}
+
 /// 视频纹理(WE 把 MP4 嵌进 .tex 当动态贴图)的逐帧实时播放。
 /// AVPlayer 无限循环 + 静音播放 → AVPlayerItemVideoOutput 取 CVPixelBuffer
 /// → CVMetalTextureCache 零拷贝转 MTLTexture,每帧由渲染循环调 currentTexture() 拉取。
 ///
 /// 失败兜底:取不到帧时返回上一帧;从未成功则返回首帧静态纹理(decode 阶段已备好)。
-final class VideoTexture {
+final class VideoTexture: SceneVideoPlayback {
     private let player: AVPlayer
     private let output: AVPlayerItemVideoOutput
     private var loopObserver: NSObjectProtocol?   // 播到结尾 → seek 回 0 重播(手动循环)
@@ -18,6 +47,62 @@ final class VideoTexture {
     private var lastTexture: MTLTexture       // 至少有首帧静态兜底
     private var lastRetention: (CVMetalTexture, CVPixelBuffer)? = nil   // 持有 lastTexture 底层 IOSurface 的父对象
     private var isPaused = false
+    private var layerVisible = true
+    private let trace = WPEnv.vars["WP_DBG_VIDEO"] != nil
+    private var requestedPlay = true
+    private var speed: Float = 1
+    private var sought = false
+    private var frameInterval: Double = 0
+    private(set) var displayedTime: Double?
+    private var shouldPlay: Bool { !isPaused && layerVisible && requestedPlay && speed > 0 }
+    private func updateTransport() {
+        if shouldPlay { player.playImmediately(atRate: speed) }
+        else { player.pause() }
+    }
+
+    var duration: Double {
+        let seconds = player.currentItem?.duration.seconds ?? 0
+        return seconds.isFinite && seconds > 0 ? seconds : 0
+    }
+    var currentTime: Double {
+        let seconds = player.currentTime().seconds
+        return seconds.isFinite ? max(0, seconds) : 0
+    }
+    var isPlaying: Bool { player.timeControlStatus == .playing }
+    var playbackRate: Double {
+        get { avLock.lock(); defer { avLock.unlock() }; return Double(speed) }
+        set {
+            guard newValue.isFinite, newValue >= 0, newValue <= 16 else { return }
+            avLock.lock(); defer { avLock.unlock() }
+            guard Float(newValue) != speed else { return }
+            speed = Float(newValue)
+            updateTransport()
+        }
+    }
+    func seek(seconds: Double) {
+        guard seconds.isFinite, seconds >= 0, seconds < 1e9 else { return }
+        avLock.lock(); defer { avLock.unlock() }
+        sought = true
+        let end = duration
+        let to = CMTime(seconds: end > 0 ? min(seconds, end) : seconds, preferredTimescale: 60000)
+        player.seek(to: to, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+    func setPlaying(_ enabled: Bool) {
+        avLock.lock(); defer { avLock.unlock() }
+        guard requestedPlay != enabled || (enabled && speed == 0) else { return }
+        requestedPlay = enabled
+        if enabled && speed == 0 { speed = 1 }
+        updateTransport()
+    }
+    func setVisible(_ visible: Bool) {
+        avLock.lock(); defer { avLock.unlock() }
+        guard layerVisible != visible else { return }
+        layerVisible = visible
+        updateTransport()
+        if trace {
+            Log.write("VideoTexture: \(ObjectIdentifier(self)) visible=\(visible) rate=\(player.rate) at=\(currentTime)")
+        }
+    }
     let width: Int
     let height: Int
 
@@ -26,7 +111,8 @@ final class VideoTexture {
     private let avLock = NSLock()
 
     /// data: 完整 MP4 字节。fallbackFrame: decode 阶段提的首帧(RGBA8)作初值/兜底。
-    init?(data: Data, device: MTLDevice, fallback: MTLTexture) {
+    init?(data: Data, device: MTLDevice, fallback: MTLTexture, visible: Bool = true) {
+        self.layerVisible = visible
         self.device = device
         self.lastTexture = fallback
         self.width = fallback.width
@@ -57,20 +143,35 @@ final class VideoTexture {
         player = p
 
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
-        if textureCache == nil { Log.write("VideoTexture: CVMetalTextureCache create failed"); return nil }
+        if textureCache == nil {
+            try? FileManager.default.removeItem(at: tmp)
+            Log.write("VideoTexture: CVMetalTextureCache create failed")
+            return nil
+        }
 
         loopObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.avLock.lock()
-            let shouldPlay = !self.isPaused
             self.player.seek(to: .zero)
-            if shouldPlay { self.player.play() }
+            self.updateTransport()
             self.avLock.unlock()
         }
 
-        p.play()
-        Log.write("VideoTexture: playing \(width)x\(height) (\(data.count) bytes)")
+        // Track metadata may arrive after the first frame. Until then sample independently.
+        Task { [weak self, asset = item.asset] in
+            guard let tracks = try? await asset.loadTracks(withMediaType: .video),
+                  let track = tracks.first, let interval = try? await track.load(.minFrameDuration),
+                  interval.isNumeric, interval.seconds > 0 else { return }
+            self?.setFrameInterval(interval.seconds)
+        }
+        if visible { p.play() }
+        Log.write("VideoTexture: loaded visible=\(visible) \(width)x\(height) (\(data.count) bytes)")
+    }
+
+    private func setFrameInterval(_ seconds: Double) {
+        avLock.lock(); defer { avLock.unlock() }
+        frameInterval = seconds
     }
 
     private let tmpURL: URL
@@ -95,14 +196,22 @@ final class VideoTexture {
     private var pending: [(CVMetalTexture, CVPixelBuffer)] = []   // 本帧产出,待 attach
 
     /// 拉取当前时刻的视频帧 → MTLTexture。无新帧时返回上一帧。线程:渲染循环(后台)。
-    func currentTexture() -> MTLTexture {
+    func sampleClock(at hostTime: Double) -> VideoSampleClock {
+        avLock.lock(); defer { avLock.unlock() }
+        return VideoSampleClock(seconds: output.itemTime(forHostTime: hostTime).seconds,
+                                duration: duration, frame: frameInterval, rate: player.rate, sought: sought)
+    }
+
+    func currentTexture(at hostTime: Double, mediaTime: Double? = nil) -> MTLTexture {
         // 审计修复 #2:整段持锁,保护对 output 的访问及 lastTexture/pending 的读写,
         // 与主线程 pause/resume/deinit 互斥。
         avLock.lock()
         defer { avLock.unlock() }
-        let host = output.itemTime(forHostTime: CACurrentMediaTime())
-        guard output.hasNewPixelBuffer(forItemTime: host),
-              let pb = output.copyPixelBuffer(forItemTime: host, itemTimeForDisplay: nil) else {
+        let target = mediaTime.map { CMTime(seconds: $0, preferredTimescale: 600000) }
+            ?? output.itemTime(forHostTime: hostTime)
+        var display = CMTime.invalid
+        guard target.isNumeric, output.hasNewPixelBuffer(forItemTime: target),
+              let pb = output.copyPixelBuffer(forItemTime: target, itemTimeForDisplay: &display) else {
             return lastTexture
         }
         guard let cache = textureCache else { return lastTexture }
@@ -120,6 +229,7 @@ final class VideoTexture {
         pending.append(retention)
         if pending.count > 4 { pending.removeFirst() }   // 兜底:attach 没被调到时不无限涨
         lastRetention = retention
+        displayedTime = display.isNumeric ? display.seconds : nil
         lastTexture = tex
         return tex
     }
@@ -145,5 +255,5 @@ final class VideoTexture {
     /// 暂停/恢复(省电)。
     // 审计修复 #2:主线程调用,与后台 currentTexture 共用 player/output → 持锁。
     func pause() { avLock.lock(); isPaused = true; player.pause(); avLock.unlock() }
-    func resume() { avLock.lock(); isPaused = false; player.play(); avLock.unlock() }
+    func resume() { avLock.lock(); isPaused = false; updateTransport(); avLock.unlock() }
 }

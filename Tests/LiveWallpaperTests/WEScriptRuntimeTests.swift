@@ -538,3 +538,219 @@ final class WEScriptRuntimeTests: XCTestCase {
         )
     }
 }
+
+extension WEScriptRuntimeTests {
+    private final class TestClip: SceneVideoPlayback {
+        let duration = 8.0
+        var currentTime = 0.0
+        var isPlaying = false
+        var playbackRate = 1.0
+        func seek(seconds: Double) { currentTime = seconds }
+        func setPlaying(_ enabled: Bool) { isPlaying = enabled }
+    }
+
+    func testVideoControllerDrivesHiddenLayerAndShader() throws {
+        let script = """
+        engine.registerAsset('models/clip.json');
+        let active = false;
+        export function applyUserProperties(p) { active = p.mode === 'play'; }
+        export function update(value) {
+            const target = thisScene.getLayer('clip');
+            const video = target.getVideoTexture();
+            target.visible = active;
+            target.getEffect('transition').visible = !active;
+            if (active) {
+                video.setCurrentTime(video.duration * engine.userProperties.position);
+                video.rate = 1.25;
+                video.play();
+            } else {
+                video.pause();
+            }
+            shared.blend = video.isPlaying() ? video.getCurrentTime() / video.duration : 0;
+            return value;
+        }
+        """
+        let runtime = try XCTUnwrap(WEScript(script: script, propertyOverrides: [:], tag: "video-test"))
+        let clip = TestClip()
+        runtime.setSceneLayers([.init(id: 18, name: "clip", parentId: nil, visible: false, alpha: 1,
+                                      color: .init(repeating: 1), origin: .zero, scale: .init(repeating: 1),
+                                      angles: .zero, size: .init(1920, 1080))])
+        runtime.bindVideo(clip, layerID: 18)
+        runtime.setUserProperties(["mode": .string("play"), "position": .number(0.25)])
+        runtime.applyUserProperties(["mode"])
+        _ = runtime.runBool(current: true, simTime: 0, frametime: 1.0 / 30)
+        XCTAssertFalse(runtime.didFail)
+        XCTAssertEqual(runtime.readLayerWrites()[18]?.visible, true)
+        XCTAssertEqual(runtime.readLayerWrites()[18]?.effects["transition"], false)
+        XCTAssertTrue(clip.isPlaying)
+        XCTAssertEqual(clip.currentTime, 2)
+        XCTAssertEqual(clip.playbackRate, 1.25)
+        XCTAssertTrue(runtime.sharedJSON().contains("\"blend\":0.25"))
+        runtime.setUserProperties(["mode": .string("pause")])
+        runtime.applyUserProperties(["mode"])
+        _ = runtime.runBool(current: true, simTime: 1, frametime: 1.0 / 30)
+        XCTAssertEqual(runtime.readLayerWrites()[18]?.visible, false)
+        XCTAssertEqual(runtime.readLayerWrites()[18]?.effects["transition"], true)
+        XCTAssertFalse(clip.isPlaying)
+    }
+}
+
+extension WEScriptRuntimeTests {
+    func testStartupVideoCopyUsesRegisteredModelAndBindsAfterSelection() throws {
+        let script = """
+        engine.registerAsset('models/alt.json');
+        let next;
+        export function update(value) {
+            if (!next) {
+                let config = thisScene.getInitialLayerConfig('template');
+                delete config.id;
+                config.image = engine.userProperties.codec;
+                config.name = 'alternative';
+                next = thisScene.createLayer(config);
+                next.visible = true;
+            }
+            const video = next.getVideoTexture();
+            if (video) video.play();
+            return value;
+        }
+        """
+        let runtime = try XCTUnwrap(WEScript(script: script, propertyOverrides: [:], tag: "copy-test"))
+        runtime.setSceneLayers([.init(id: 21, name: "template", parentId: nil, visible: false, alpha: 1,
+                                      color: .init(repeating: 1), origin: .zero, scale: .init(repeating: 1),
+                                      angles: .zero, size: .init(1920, 1080))])
+        runtime.setUserProperties(["codec": .string("models/alt.json")])
+        XCTAssertEqual(runtime.selectStartupVideoModels(), [21: "models/alt.json"])
+        let video = TestClip()
+        runtime.bindVideo(video, layerID: 21)
+        _ = runtime.runBool(current: true, simTime: 1, frametime: 1.0 / 30)
+        XCTAssertFalse(runtime.didFail)
+        XCTAssertTrue(video.isPlaying)
+        XCTAssertEqual(runtime.readLayerWrites()[21]?.visible, true)
+    }
+}
+
+extension WEScriptRuntimeTests {
+    func testVideoHandleCapturedBeforePlayerAndLegacyGlobalShareTransport() throws {
+        let source = """
+        const cached = thisLayer.getVideoTexture();
+        export function update(value) {
+            if (engine.runtime < 1) {
+                cached.setRate(0.75);
+                video.setCurrentTime(3);
+                cached.play();
+                return video.isPlaying && video.duration === 8 && video.rate === 0.75;
+            }
+            video.stop();
+            return !cached.isPlaying() && cached.getCurrentTime() === 0;
+        }
+        """
+        let js = try XCTUnwrap(WEScript(script: source, propertyOverrides: [:], tag: "own-video"))
+        let clip = TestClip()
+        js.setTemplateLayerIdentity(id: 4, name: "clip", parentId: nil, visible: true, alpha: 1, color: .init(repeating: 1))
+        js.setSceneLayers([.init(id: 4, name: "clip", parentId: nil, visible: true, alpha: 1,
+                                 color: .init(repeating: 1), origin: .zero, scale: .init(repeating: 1),
+                                 angles: .zero, size: .init(320, 180))])
+        js.bindVideo(clip, layerID: 4)
+        XCTAssertEqual(js.runBool(current: false, simTime: 0), true)
+        XCTAssertEqual(clip.currentTime, 3)
+        XCTAssertEqual(clip.playbackRate, 0.75)
+        XCTAssertEqual(js.runBool(current: false, simTime: 1), true)
+        XCTAssertFalse(clip.isPlaying)
+        XCTAssertEqual(clip.currentTime, 0)
+    }
+
+    func testSyncRequiresSameTimelineAndExplicitSeek() {
+        func clock(_ t: Double, length: Double = 30, fps: Double = 24,
+                   rate: Float = 1, sought: Bool = false) -> VideoSampleClock {
+            .init(seconds: t, duration: length, frame: 1 / fps, rate: rate, sought: sought)
+        }
+        let current = clock(3)
+        XCTAssertTrue(current.canShareTime(with: clock(3.006, sought: true)))
+        XCTAssertFalse(current.canShareTime(with: clock(3.006)))
+        XCTAssertFalse(current.canShareTime(with: clock(3.05, sought: true)))
+        XCTAssertFalse(current.canShareTime(with: clock(3, length: 25, sought: true)))
+        XCTAssertFalse(current.canShareTime(with: clock(3, fps: 30, sought: true)))
+        XCTAssertFalse(current.canShareTime(with: clock(3, rate: 0.99, sought: true)))
+        XCTAssertFalse(current.canShareTime(with: clock(.nan, sought: true)))
+        XCTAssertFalse(clock(29.994).canShareTime(with: clock(0.003, sought: true)))
+    }
+
+    func testScriptedHiddenEffectAndSharedParameter() throws {
+        let source = """
+        export function update(value) {
+            const layer = engine.getObjectByName('mask');
+            const gate = layer.getEffect('sweep');
+            gate.visible = !gate.visible;
+            shared.amount = engine.userProperties.amount;
+            return value;
+        }
+        """
+        let raw: [[String: Any]] = [[
+            "file": "effects/sample/effect.json", "name": "sweep", "visible": false,
+            "passes": [["constantshadervalues": ["mix": [
+                "value": 0, "script": "export function update(v) { return shared.amount; }"
+            ]]]]
+        ]]
+        XCTAssertTrue(SceneDocument.parseEffects(raw, keepWENamed: true).isEmpty)
+        var effect = try XCTUnwrap(SceneDocument.parseEffects(raw, keepWENamed: true, scriptedEffects: ["sweep"]).first)
+        XCTAssertTrue(effect.initiallyHidden)
+        let js = try XCTUnwrap(WEScript(script: source, propertyOverrides: [:], tag: "shader-controller"))
+        js.setSceneLayers([.init(id: 7, name: "mask", parentId: nil, visible: true, alpha: 1,
+                                 color: .init(repeating: 1), origin: .zero, scale: .init(repeating: 1),
+                                 angles: .zero, size: .init(320, 180))])
+        js.setUserProperties(["amount": .number(0.625)])
+        js.setHiddenEffects(["sweep"], layerID: 7)
+        _ = js.runBool(current: true, simTime: 0)
+        XCTAssertEqual(js.readLayerWrites()[7]?.effects["sweep"], true)
+        effect.applyScriptBindings(at: 0, frametime: 1.0 / 30, sharedSnapshots: [js.sharedJSON()])
+        XCTAssertEqual(effect.weParams["mix"].flatMap(Double.init), 0.625)
+        _ = js.runBool(current: true, simTime: 1)
+        XCTAssertEqual(js.readLayerWrites()[7]?.effects["sweep"], false)
+    }
+
+    func testHiddenImageClockTransitionsWithoutLoadingUnreferencedLayer() throws {
+        final class Fixture: SceneSource {
+            let data: Data
+            var allPaths: [String] { ["scene.json"] }
+            func data(for path: String) -> Data? { path == "scene.json" ? data : nil }
+            init() throws {
+                func image(_ id: Int, _ name: String) -> [String: Any] {
+                    ["id": id, "name": name, "image": "models/solidlayer.json",
+                     "origin": "80 45 0", "size": "160 90", "visible": false]
+                }
+                let script = """
+                export function update(value) {
+                    const h = engine.timeOfDay * 24;
+                    const day = h >= 7 && h < 19;
+                    thisScene.getLayer('sky').visible = day;
+                    engine.getObjectById(12).visible = !day;
+                    return value;
+                }
+                """
+                let objects = [
+                    image(11, "sky"), image(12, "stars"), image(13, "unused"),
+                    ["id": 14, "name": "clock", "visible": ["value": true, "script": script]]
+                ]
+                data = try JSONSerialization.data(withJSONObject: ["objects": objects,
+                    "general": ["orthogonalprojection": ["width": 160, "height": 90]]])
+            }
+        }
+        let source = try Fixture()
+        let doc = try XCTUnwrap(SceneDocument.build(from: source))
+        XCTAssertEqual(doc.logicScripts.count, 1)
+        guard let engine = SceneRenderEngine() else { throw XCTSkip("Metal unavailable") }
+        engine.load(document: doc, source: source)
+        XCTAssertTrue(engine.isAnimated)
+        XCTAssertEqual(engine.layerCount, 2)
+        XCTAssertNil(engine.layerVisibility(id: 13))
+        for (step, item) in [(6,59,false), (7,0,true), (18,59,true), (19,0,false), (0,0,false)].enumerated() {
+            let date = try XCTUnwrap(Calendar.current.date(from: DateComponents(year: 2026, month: 6, day: 10,
+                                                                                hour: item.0, minute: item.1)))
+            WEScript.$frameDate.withValue(date) {
+                engine.update(time: Double(step), mouseNorm: .zero)
+            }
+            XCTAssertEqual(engine.layerVisibility(id: 11), item.2)
+            XCTAssertEqual(engine.layerVisibility(id: 12), !item.2)
+        }
+    }
+}

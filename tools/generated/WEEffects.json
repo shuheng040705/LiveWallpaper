@@ -93985,5 +93985,64 @@
     ]
    }
   ]
+ },
+ "neuro_evil_daynight_wipe": {
+  "variants": [
+   {
+    "combos": {},
+    "passes": [
+     {
+      "shader": "effects/neuro_evil_daynight_wipe",
+      "target": null,
+      "bind": [],
+      "uniformMeta": {
+       "g_Texture0": {
+        "material": "framebuffer",
+        "default": null,
+        "combo": null
+       },
+       "u_cycle": {
+        "material": "Cycle",
+        "default": 1,
+        "combo": null
+       }
+      },
+      "targetScale": 1,
+      "vert": {
+       "metal": "effects__neuro_evil_daynight_wipe__base__vert.metal",
+       "entry": "main0",
+       "uniforms": [
+        {
+         "name": "g_ModelViewProjectionMatrix",
+         "offset": 0,
+         "type": "mat4"
+        }
+       ],
+       "samplers": [],
+       "ubuf": 0
+      },
+      "frag": {
+       "metal": "effects__neuro_evil_daynight_wipe__base__frag.metal",
+       "entry": "main0",
+       "uniforms": [
+        {
+         "name": "u_cycle",
+         "offset": 0,
+         "type": "float"
+        }
+       ],
+       "samplers": [
+        {
+         "name": "g_Texture0",
+         "texIndex": 0,
+         "sampIndex": 0
+        }
+       ],
+       "ubuf": 0
+      }
+     }
+    ]
+   }
+  ]
  }
 }

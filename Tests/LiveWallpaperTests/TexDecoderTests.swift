@@ -341,3 +341,20 @@ final class TexDecoderTests: XCTestCase {
         XCTAssertEqual(dataPixels, [200, 100, 0, 255])
     }
 }
+
+extension TexDecoderTests {
+    func testVideoInNonZeroOffsetPackageSlice() {
+        let mp4 = [UInt8](arrayLiteral: 0, 0, 0, 24) + Array("ftypisom".utf8) + [UInt8](repeating: 0, count: 1024)
+        let tex = makeTexV5B3(flags: 32, freeImageFormat: 35, payload: mp4)
+        let data = Data(repeating: 0, count: 70) + tex + Data(repeating: 255, count: 64)
+        let view = data[70..<(70 + tex.count)]
+        XCTAssertTrue(TexDecoder.isVideoTexture(view))
+        XCTAssertFalse(TexDecoder.isVideoTexture(view.prefix(21)))
+        XCTAssertFalse(TexDecoder.isVideoTexture(makeTexV5B3(payload: [0, 1, 2])))
+        XCTAssertNil(TexDecoder.decodeFirstMip(view.dropLast()))
+        guard case let .video(result)? = TexDecoder.decodeFirstMip(view) else {
+            return XCTFail("Failed to decode video texture from package")
+        }
+        XCTAssertEqual(result, Data(mp4))
+    }
+}

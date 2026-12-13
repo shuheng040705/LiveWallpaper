@@ -230,6 +230,8 @@ struct LayerEffect {
     var p: SIMD4<Float>     // 参数槽(旧内联手写路径用);各 effect 自定义含义
     var maskPath: String?   // 遮罩纹理(pkg 内路径);非 nil 时效果只作用于遮罩白色区域
     // 转译特效引擎用:WE effect 名 + pkg 真实参数(material-key→值)+ combos。
+    var scriptName: String = ""
+    var initiallyHidden = false
     var weName: String = ""
     // scene.json `effects[]` 中的原始下标。parseEffects 会过滤不可见/未知特效，不能再用过滤后的
     // 数组下标去关联共享脚本宿主；保留原始下标后，NSL 宿主算出的 constantshadervalues 回灌
@@ -759,6 +761,56 @@ struct CameraPathAnim {
     var hasAnimation: Bool { origin != nil || zoom != nil }
 }
 
+/// Literal references keep unrelated hidden artwork out of GPU memory. Computed
+/// names (arrays, loops, property values) require a conservative set of targets.
+struct ScriptTargets {
+    private var keys = Set<String>()
+    private var dynamic = false
+    private(set) var effects = Set<String>()
+    private static let lookup = try! NSRegularExpression(
+        pattern: #"\b(getLayer|getObjectByName|getObjectById|getInitialLayerConfig|getEffect)\s*\(\s*(?:(?:'([^'\\]*)'|"([^"\\]*)"|(\d+))\s*\))?"#
+    )
+
+    init(objects: [[String: Any]]) {
+        for object in objects { scan(object) }
+    }
+
+    private mutating func scan(_ node: Any) {
+        if let fields = node as? [String: Any] {
+            if let script = fields["script"] as? String { add(script) }
+            for value in fields.values where !(value is String) { scan(value) }
+        } else if let items = node as? [Any] {
+            for item in items { scan(item) }
+        }
+    }
+
+    private mutating func add(_ script: String) {
+        let visibility = script.range(of: #"\.\s*visible\s*=(?!=)"#, options: .regularExpression) != nil
+        guard visibility || script.contains("getVideoTexture") || script.contains("getEffect") else { return }
+        if visibility && script.contains("enumerateLayers") { dynamic = true }
+        let text = script as NSString
+        for match in Self.lookup.matches(in: script, range: NSRange(location: 0, length: text.length)) {
+            let key = (2...4).map { match.range(at: $0) }.first { $0.location != NSNotFound }
+            let method = text.substring(with: match.range(at: 1))
+            if method == "getInitialLayerConfig", key == nil, script.contains("getLayer(") {
+                // A computed clone template is not itself a visibility write.
+                continue
+            }
+            if method == "getEffect" {
+                if let key { effects.insert(text.substring(with: key)) }
+            } else if let key {
+                keys.insert(text.substring(with: key))
+            } else {
+                dynamic = true
+            }
+        }
+    }
+
+    func includes(id: Int, name: String) -> Bool {
+        dynamic || keys.contains(String(id)) || keys.contains(name)
+    }
+}
+
 /// 解析后的场景文档:画布尺寸 + 背景色 + 图层列表(按绘制顺序,后画的在上)。
 struct SceneDocument {
     /// 当前 build 的完整 scene 脚本对象树。属性脚本可能在解析阶段立即执行 init/update，
@@ -820,6 +872,7 @@ struct SceneDocument {
     var changedUserPropertyNames: [String] = []
     // 跨层逻辑控制器脚本(applyUserProperties / Dock 显隐):挂在无 image 容器对象 visible 字段、用 getLayer
     //   写其它层显隐的脚本(土星 Dock 主控)。引擎每帧跑 update + readLayerWrites 回灌目标层。空集 → 零影响。
+    var scriptTargets = ScriptTargets(objects: [])
     var logicScripts: [WEScript] = []
     // 后处理(fullscreenlayer 上的 bloom/filmgrain/localcontrast 等):真 WE 转译特效链,
     // 按 scene 顺序、仅可见者。在最终合成帧上依次跑 WEEffectChain(替代旧的手写假 bloom)。
@@ -1223,6 +1276,8 @@ struct SceneDocument {
         //   据 scriptProperties.enableDock 每帧写各图标层 alpha/visible)。这类对象会被下方 image guard 丢弃,
         //   故此处单独收集;引擎安装真实层注册表 + 每帧跑其 update + readLayerWrites 回灌目标层。
         var logicScripts: [WEScript] = []
+        var logicIDs = Set<Int>()
+        let scriptTargets = ScriptTargets(objects: objects)
         var projectLayers: [ProjectLayerDesc] = []
         var hasCursorRipple = false
         var cursorRippleCutoff = 0
@@ -1462,12 +1517,13 @@ struct SceneDocument {
             if obj["image"] == nil,
                WPEnv.vars["WP_NO_APPLY_USERPROPS"] == nil,
                let vdict = obj["visible"] as? [String: Any], let vsrc = vdict["script"] as? String,
-               vsrc.contains("getLayer") || vsrc.contains("getObjectByName") || vsrc.contains("getObjectById"),
+               vsrc.contains("getLayer") || vsrc.contains("getObjectByName") || vsrc.contains("getObjectById") || vsrc.contains("getInitialLayerConfig") || vsrc.contains("enumerateLayers"),
                let ls = Self.parseVectorScript(obj["visible"],
                             tag: "logic:\((obj["name"] as? String) ?? "?")", canvas: canvas,
                             layerObject: obj),
                ls.usesLayerAPI {
                 logicScripts.append(ls)
+                if let id = obj["id"] as? Int { logicIDs.insert(id) }
                 Log.write("xlayer: collected logic controller '\(obj["name"] as? String ?? "?")' (id=\((obj["id"] as? NSNumber)?.intValue ?? -1))")
                 continue   // 容器对象本身不渲染(无 image),逻辑由 logicScript 承载
             }
@@ -1776,7 +1832,7 @@ struct SceneDocument {
             // keepWENamed:保留所有有 weName 的真 WE 转译特效(godrays/iris/shimmer/swing/blur/
             // twirl 等没有旧 kind 映射的也照样跑真 shader),不再被 kind==.none 门丢掉。
             let effects = Self.parseEffects(obj["effects"], keepWENamed: true, source: source,
-                                            canvas: canvas)
+                                            scriptedEffects: scriptTargets.effects, owner: obj, canvas: canvas)
             // effect pass override(ObjectParser.cpp:381-394):与 effects 一一对应(保序、含被滤掉的位置→空)。
             let passOverrides = Self.parseEffectPassOverridesPerEffect(obj["effects"])
             // animationlayers(puppet warp,ObjectParser.cpp:439-463):rate/visible/blend/animation,解析存下。
@@ -1833,7 +1889,7 @@ struct SceneDocument {
             //   POT 与否——这才是 WE 当年是否按 POT 导出+记 cropoffset 的真信号。lwe 不读 cropoffset(此为补真 WE 语义)。
             func isPOT(_ n: Int) -> Bool { n > 0 && (n & (n - 1)) == 0 }
             var texContainerPOT = false
-            if let tp = texPath, let blob = source.data(for: tp), let h = TexDecoder.headerWH(blob) {
+            if let tp = texPath, let blob = source.textureData(for: tp), let h = TexDecoder.headerWH(blob) {
                 texContainerPOT = isPOT(h.texW) && isPOT(h.texH)
             }
             // ⭐cropoffset 规则:**静态顶层件=半量应用,有父子件=不应用,relative origin 动画=不应用**。
@@ -1906,7 +1962,7 @@ struct SceneDocument {
             //   (脚本 `baseOrigin = thisLayer.origin` 要读对);visibleScript 留 nil(不当布尔脚本驱动)。
             let visScript = Self.parseVectorScript(obj["visible"], tag: "vis:\(layer.name)",
                                                    canvas: canvas, layerObject: obj)
-            if let vs = visScript, vs.createsLayers {
+            if let vs = visScript, vs.createsLayers, !vs.createsVideoCopies {
                 vs.setTemplateLayerTransform(origin: absOrigin, scale: absScale, angles: absAngles)
                 layer.instancedBarsScript = vs
                 // bar 模板基准像素尺寸:bar.json autosize → 纹理 wh;scene.json size 字段(此壁纸="4 4")即等于
@@ -2321,6 +2377,7 @@ struct SceneDocument {
         doc.cameraShakeRoughness = cameraShakeRoughness
         doc.cameraShakeSpeed = cameraShakeSpeed
         doc.changedUserPropertyNames = changedUserPropertyNames   // 跨层控制器首帧 applyUserProperties 用
+        doc.scriptTargets = scriptTargets
         doc.logicScripts = logicScripts                           // 无 image 容器上的 Dock 等跨层控制器脚本
         doc.postChain = postChain
         doc.postChainLayerCutoff = postChainLayerCutoff
@@ -2372,7 +2429,7 @@ struct SceneDocument {
         }
         // 渲染覆盖清单:逐 scene 对象列出【已渲染/未渲染 + 原因】,写日志(/tmp/coverage_<id>.log)。
         // 目的:系统性发现被「跳过」的渲染项(如曾漏的打雷 composelayer),不再靠用户逐个指出。
-        var gaps = Self.writeCoverageReport(objects: objects, layers: layers, emitters: emitters, sounds: sounds,
+        var gaps = Self.writeCoverageReport(objects: objects, layers: layers, logicIDs: logicIDs, emitters: emitters, sounds: sounds,
                                             projectLayers: projectLayers, postChain: postChain, source: source,
                                             wallpaperID: item?.id)
         // ⭐渲染缺口收集(2026-06-19,用户政策):除 🔴 覆盖问题外,再加 **T1=可见层引用了未转译特效**
@@ -2402,7 +2459,7 @@ struct SceneDocument {
     /// 返回**渲染缺口**用户可读描述(reason 含 🔴 的真问题项:composelayer跳过/文本脚本失败/解码失败/
     /// 挂未实现特效等)。供 SceneDocument.renderGaps + UI 弹窗。合法跳过(visible=false/instanced/light/sound)不计入。
     @discardableResult
-    private static func writeCoverageReport(objects: [[String: Any]], layers: [LayerDesc],
+    private static func writeCoverageReport(objects: [[String: Any]], layers: [LayerDesc], logicIDs: Set<Int>,
                                             emitters: [ParticleEmitterDesc], sounds: [SoundDesc],
                                             projectLayers: [ProjectLayerDesc], postChain: [LayerEffect],
                                             source: SceneSource, wallpaperID: String?) -> [String] {
@@ -2442,6 +2499,8 @@ struct SceneDocument {
                 reason = (obj["text"] != nil) ? "文本层"
                     : (image.isEmpty && obj["shape"] != nil ? "自绘满画布特效层(DIRECTDRAW 光束/lightshafts,additive 合成)"
                     : (image.contains("solidlayer") || mdlSolid ? "纯色/音频条层" : "图层"))
+            } else if logicIDs.contains(id) {
+                status = "已处理"; reason = "跨层逻辑控制器"
             } else if projIds.contains(id) {
                 status = "已渲染"; reason = "projectlayer 组合层(FBO 链)"
             } else if soundIds.contains(id) {
@@ -2788,12 +2847,15 @@ struct SceneDocument {
     /// source(缺陷 3):传进后 resolveMask 能走多级 fallback(materials/<ref>.tex / <ref>.tex / 内置),
     /// 解开遮罩 .tex 不在 materials/<base>.tex 时被静默丢弃的 bug。为 nil 时退回旧单级解析(无 source 调用点)。
     static func parseEffects(_ raw: Any?, keepWENamed: Bool = false, source: SceneSource? = nil,
+                             scriptedEffects: Set<String> = [], owner: [String: Any]? = nil,
                              canvas: SIMD2<Float> = SIMD2(1920, 1080)) -> [LayerEffect] {
         guard let arr = raw as? [[String: Any]] else { return [] }
         var out: [LayerEffect] = []
         for (sceneEffectIndex, e) in arr.enumerated() {
             // effect 自身可见性(可被脚本属性包装 / 绑用户开关)。
-            guard Self.effectVisible(e["visible"]) else {
+            let hidden = !Self.effectVisible(e["visible"])
+            let addressed = (e["name"] as? String).map(scriptedEffects.contains) == true
+            guard !hidden || (addressed && (e["visible"] as? Bool) == false) else {
                 Log.write("FXDIAG parse-drop visible-gate file=\((e["file"] as? String) ?? "?") visible=\(String(describing: e["visible"]).prefix(120))")
                 continue
             }
@@ -2932,6 +2994,7 @@ struct SceneDocument {
                                tag: "fx:\(weName).\(k)",
                                canvas: canvas
                            ) {
+                            if let owner { Self.bindTemplateLayer(script, to: owner) }
                             passScripts[k] = script
                         }
                     }
@@ -2979,6 +3042,8 @@ struct SceneDocument {
                                  weName: weName, weParams: weParams,
                                  weParamsPerPass: weParamsPerPass, weCombos: weCombos,
                                  weAux: weAux)
+            le.scriptName = e["name"] as? String ?? weName
+            le.initiallyHidden = hidden
             le.sceneEffectIndex = sceneEffectIndex
             le.weSceneCombos = weSceneCombos
             le.weAnim = weAnim
@@ -3002,7 +3067,7 @@ struct SceneDocument {
             "materials/\(base).tex",
             "\(base).tex"
         ]
-        for c in candidates where source.data(for: c) != nil { return c }
+        for c in candidates where source.textureData(for: c) != nil { return c }
         // 兜底:在所有路径里找文件名匹配的 .tex
         let target = (base as NSString).lastPathComponent + ".tex"
         if let m = source.allPaths.first(where: { ($0 as NSString).lastPathComponent == target }) { return m }
@@ -3804,13 +3869,23 @@ struct SceneDocument {
         return nil
     }
 
+    static func videoVariant(_ path: String, source: SceneSource) -> String? {
+        guard let material = source.json(for: path)?["material"] as? String,
+              let passes = source.json(for: material)?["passes"] as? [[String: Any]],
+              let textures = passes.first?["textures"] as? [Any],
+              let base = textures.first as? String, !base.isEmpty,
+              let resolved = resolveTexture(base: base, source: source),
+              let bytes = source.textureData(for: resolved), TexDecoder.isVideoTexture(bytes) else { return nil }
+        return resolved
+    }
+
     private static func resolveTexture(base: String, source: SceneSource) -> String? {
         let candidates = [
             "materials/\(base).tex",
             "\(base).tex",
             base.hasSuffix(".tex") ? base : "\(base).tex"
         ]
-        for c in candidates where source.data(for: c) != nil { return c }
+        for c in candidates where source.textureData(for: c) != nil { return c }
         // 兜底:在所有路径里找文件名匹配的 .tex
         let target = (base as NSString).lastPathComponent + ".tex"
         return source.allPaths.first { ($0 as NSString).lastPathComponent == target }

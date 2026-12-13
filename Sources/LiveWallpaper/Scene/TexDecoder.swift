@@ -142,6 +142,16 @@ enum TexDecoder {
         return decodeFirstMipWithFlags(blob)?.tex
     }
 
+    static func isVideoTexture(_ blob: Data) -> Bool {
+        let bytes = Array(blob.prefix(128))
+        guard bytes.starts(with: "TEXV".utf8), let first = bytes.firstIndex(of: 0),
+              bytes.dropFirst(first + 1).starts(with: "TEXI".utf8),
+              let second = bytes.dropFirst(first + 1).firstIndex(of: 0),
+              bytes.count >= second + 9 else { return false }
+        // TEXV, TEXI, format (Int32), flags (Int32 little endian).
+        return Int(bytes[second + 5]) & TexFlags.video != 0
+    }
+
     /// 只读 .tex 头(TEXV/TEXI 前 7 个 int),不解码像素。返回:
     ///   texW/texH = 容器尺寸(POT,如 2048×2048);imgW/imgH = 真实内容尺寸(如 1198×1200)。
     /// 用途:cropoffset 判定。容器≠内容(texW≠imgW)⇒ 贴图被裁进 POT 容器、内容相对原图发生位移,
@@ -206,8 +216,8 @@ enum TexDecoder {
     /// dataTexture=true:把双通道格式(RG88)当**数据贴图**解(R→R、G→G,如 waterflow 流向场 R=水平/G=垂直、
     /// 法线 RG=xy),而非默认的「亮度 R + alpha G」(精灵/颜色贴图用)。仅特效辅助槽(flowmask/法线/相位)传 true。
     static func decodeFirstMipWithFlags(_ blob: Data, dataTexture: Bool = false) -> (tex: DecodedTex, flags: TexFlags)? {
-        let bytes = [UInt8](blob)
-        var p = 0
+        let bytes = blob
+        var p = bytes.startIndex
 
         func readCString() -> String? {
             guard let nul = bytes[p...].firstIndex(of: 0) else { return nil }
@@ -216,7 +226,7 @@ enum TexDecoder {
             return s
         }
         func readI32() -> Int? {
-            guard p + 4 <= bytes.count else { return nil }
+            guard p + 4 <= bytes.endIndex else { return nil }
             let v = UInt32(bytes[p]) | (UInt32(bytes[p+1]) << 8) | (UInt32(bytes[p+2]) << 16) | (UInt32(bytes[p+3]) << 24)
             p += 4
             return Int(Int32(bitPattern: v))
@@ -279,7 +289,7 @@ enum TexDecoder {
 
         /// 解析单个 mip 头并返回 (w, h, 已解压字节)。cursor 前进到该 mip 数据之后。
         /// 严格按 reference parseMipmap(40-93):TEXB0004 头部 extra → w,h →(有压缩字段时)compression,uncompressedSize → compressedSize → data。
-        func readMip() -> (w: Int, h: Int, raw: [UInt8])? {
+        func readMip() -> (w: Int, h: Int, raw: [UInt8], video: Data?)? {
             // TEXB0004 的 mip 头:reference parseMipmap(44-54)说有 extra 头(2 u32 + json 串 + 1 u32),
             // 但实测本库 192/192 个 TEXB0004 文件 w/h 紧跟 mipCount、**没有** extra 头(当前 WE 版本已去掉)。
             // 审计修复(HIGH):收紧 extra-header 探测。原判定只看「下两个 i32 是否落在 1..16384」,
@@ -306,7 +316,7 @@ enum TexDecoder {
                 var selfConsistent = false
                 if plausibleDim(w0, wBound), plausibleDim(h0, hBound) {
                     if hasCompressionField { _ = readI32(); _ = readI32() }   // compression, uncompressedSize
-                    if let szC0 = readI32(), szC0 > 0, p + szC0 <= bytes.count {
+                    if let szC0 = readI32(), szC0 > 0, p + szC0 <= bytes.endIndex {
                         selfConsistent = true     // compressedSize 落在 blob 内 → 自洽,判定无 extra 头
                     }
                 }
@@ -330,9 +340,9 @@ enum TexDecoder {
             //   w=h=0x7FFFFFFF 时,下游多处 `raw.count >= w*h*4`(以及 px*3 / px*6 / px*8)会**先算乘积
             //   再比较** → 乘积溢出 Int64 → Swift 算术溢出 trap → 整个 app 直接崩(DoS)。
             //   上界取 16384(与 TEXB0004 分支、也与 Metal 单张纹理上限同量级),超限即判为损坏。
-            guard let szC = szCopt, szC > 0, szC <= bytes.count - p,
+            guard let szC = szCopt, szC > 0, szC <= bytes.endIndex - p,
                   w > 0, h > 0, w <= Self.maxDimension, h <= Self.maxDimension else {
-                Log.write("  readMip GUARD-FAIL: w=\(w) h=\(h) comp=\(compression) szU=\(szU) szC=\(String(describing: szCopt)) p=\(p) total=\(bytes.count)")
+                Log.write("  readMip GUARD-FAIL: w=\(w) h=\(h) comp=\(compression) szU=\(szU) szC=\(String(describing: szCopt)) p=\(p) total=\(bytes.endIndex)")
                 return nil
             }
             // szU 同样要有上界:它只是文件里声明的「解压后大小」,恶意值(如 0x7FFFFFFF)会让
@@ -344,6 +354,14 @@ enum TexDecoder {
             }
             // 未压缩时 compressedSize 即字节长度(reference 注释:此变量实为 mip 字节数)。
             if compression == 0 { szU = szC }
+            // An uncompressed MP4 can be hundreds of MB. Pass the verified mip slice
+            // directly to the player instead of copying the package into several arrays.
+            if compression == 0, (freeImageType != -1 || format == 0), szC >= 12,
+               isVideoContainer(Array(bytes[p..<(p + 12)])) {
+                let video = bytes[p..<(p + szC)]
+                p += szC
+                return (w, h, [], video)
+            }
             let mip = Array(bytes[p..<(p + szC)])
             p += szC
             if compression == 1 {
@@ -351,9 +369,9 @@ enum TexDecoder {
                     Log.write("  TexDecoder fmt\(format) fif\(freeImageType) ver\(ver): LZ4 fail (szC=\(szC) szU=\(szU))")
                     return nil
                 }
-                return (w, h, d)
+                return (w, h, d, nil)
             }
-            return (w, h, mip)
+            return (w, h, mip, nil)
         }
 
         // 解码主体产出 DecodedTex?,公共出口统一附带 flags。
@@ -361,12 +379,13 @@ enum TexDecoder {
             // mip0 = image0 的第一个 mip。WE 容器是多 image × 多 mip;我们只渲染 mip0,但仍按头读完
             // 整张 image0 的 mip 链,让 cursor 落在 TEXS 段前(避免 spriteSheet 扫描错位)。
             guard let mip0Count = readI32(), mip0Count > 0 else { return nil }
-            guard let (w, h, raw) = readMip() else {
+            guard let (w, h, raw, video) = readMip() else {
                 Log.write("  TexDecoder: readMip(mip0) nil (fmt=\(format) fif=\(freeImageType) ver=\(ver) img=\(imgW)x\(imgH))")
                 return nil
             }
             // 仅需 mip0:后续逻辑不再读取 cursor `p`(spriteSheet 另从原始 Data 独立扫描),无需解压并丢弃剩余 mip。
 
+            if let video { return videoTex(video) }
             // === freeimage 容器:整块是编码图片(或视频)→ 交给上层解码器 ===
             // 对齐 reference CTexture.cpp:63-69(freeImageFormat != UNKNOWN → stbi_load_from_memory)。
             if freeImageType != -1 {

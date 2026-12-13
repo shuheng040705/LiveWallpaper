@@ -8,6 +8,12 @@ protocol SceneSource: AnyObject {
 }
 
 extension SceneSource {
+    /// Temporary slices into the mapped package. Consumers must respect Data.startIndex.
+    func textureData(for path: String) -> Data? {
+        if let package = self as? PackageSceneSource { return package.slice(for: path) }
+        return data(for: path)
+    }
+
     /// 读取并解析某个内部 JSON 文件。
     func json(for relativePath: String) -> [String: Any]? {
         guard let d = data(for: relativePath),
@@ -116,9 +122,13 @@ final class PackageSceneSource: SceneSource {
     }
 
     func data(for relativePath: String) -> Data? {
+        slice(for: relativePath).map { Data($0) }
+    }
+
+    fileprivate func slice(for relativePath: String) -> Data? {
         guard let e = entries[normalize(relativePath)] else { return nil }
         guard e.offset >= 0, e.size >= 0, e.offset <= data.count, e.size <= data.count - e.offset else { return nil }
-        return data.subdata(in: e.offset..<(e.offset + e.size))
+        return data[e.offset..<(e.offset + e.size)]
     }
 
     var allPaths: [String] { Array(entries.keys) }

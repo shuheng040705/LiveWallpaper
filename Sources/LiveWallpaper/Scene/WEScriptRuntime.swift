@@ -54,6 +54,7 @@ final class WEScript {
         case failed              // 脚本抛错/不可用 → 调用方回退
     }
 
+    @TaskLocal static var frameDate: Date?
     private let context = JSContext()!
     /// 已安装对象树。相同定义重复传入时必须保持 JS 对象身份：脚本常在 init 中缓存 parent，
     /// 若 SceneRenderEngine.load 再建一遍，缓存引用会与 thisScene/getParent 的新注册表分叉。
@@ -109,6 +110,8 @@ final class WEScript {
     /// 脚本是否在 init 里调 thisScene.createLayer(运行时动态建层,如音频条 64 根 bar)。
     /// 引擎据此走「多实例渲染同一模型」路径(runDynamicBars),不把它当普通 visible/scale 脚本(其 update void)。
     let createsLayers: Bool
+    let usesVideoTextures: Bool
+    let createsVideoCopies: Bool
     /// 脚本是否用跨层 API(thisScene.getLayer / engine.getObjectBy*):控制器脚本写**其它**层的
     /// visible/alpha/origin/scale/…(土星壁纸 Dock 主控脚本据 scriptProperties.enableDock 写各图标层
     /// `getLayer(name).visible/alpha=…`;伊蕾娜昼夜、夜莺视频时段切换同类)。引擎据此对**此脚本**安装
@@ -142,6 +145,10 @@ final class WEScript {
     ///        不注入会 TypeError 抛错 → 脚本失败 → 调用方退回旧画布快照(飘字根因 B)。
     init?(script: String, propertyOverrides: [String: Any], tag: String, canvas: SIMD2<Float> = SIMD2(1920, 1080)) {
         self.sourceTag = tag
+        usesVideoTextures = script.contains("getVideoTexture") ||
+            script.range(of: #"\bvideo\s*\.\s*(isPlaying|duration|rate|play|pause|stop|getCurrentTime|setCurrentTime|setRate)\b"#,
+                         options: .regularExpression) != nil
+        createsVideoCopies = usesVideoTextures && script.contains("getInitialLayerConfig") && script.contains("createLayer")
         usesBones = script.contains("Bone")
         readsCursorInput = script.range(of: #"\binput\b"#, options: .regularExpression) != nil
         usesShared = script.contains("shared")
@@ -150,8 +157,8 @@ final class WEScript {
         // 纯局部检查:脚本是否运行时建层(thisScene.createLayer,音频条 64 根 bar)。
         self.createsLayers = script.contains("createLayer")
         // 纯局部检查:脚本是否用跨层 API(getLayer/getObjectBy*)→ 控制器脚本写**其它**层(Dock 显隐等)。
-        self.usesLayerAPI = script.contains("getLayer") || script.contains("getObjectByName")
-            || script.contains("getObjectById") || script.contains("getParent")
+        self.usesLayerAPI = usesVideoTextures || script.contains("getLayer") || script.contains("getObjectByName")
+            || script.contains("getObjectById") || script.contains("getParent") || script.contains("enumerateLayers") || script.contains("getEffect")
 
         // JS 异常 → 记一笔并标记失败(update() 仍可能返回 undefined,调用方据 didFail/nil 回退)。
         // 只捕获引用盒(非 self),避免在所有存储属性初始化完成前引用 self。
@@ -185,11 +192,8 @@ final class WEScript {
             engine.setObject(vector.construct(withArguments: [canvas.x, canvas.y]), forKeyedSubscript: "canvasSize" as NSString)
             engine.setObject(vector.construct(withArguments: [canvas.x, canvas.y]), forKeyedSubscript: "screenResolution" as NSString)
         }
-        // 0c) 注入 video 播放控制桩。视频图层(MP4 动态贴图)的可见性/播放控制脚本会读
-        //     video.isPlaying/duration/rate/getCurrentTime() 并调 play()/pause()/stop()/setCurrentTime()。
-        //     我方 VideoTexture 自管「一直播放 + 手动循环」,这里给个**恒在播放**的桩:让这类脚本不再因
-        //     缺 video 全局每帧抛 TypeError(刷日志),可见性脚本据 isPlaying=true 正常返回可见。方法均 no-op
-        //     (播放真由 VideoTexture 控,脚本的 start/end/speed 修剪暂不接,层照常全程播放)。
+        // Legacy scripts use video.isPlaying as a property. Bind this object in place
+        // when the owner is known so references captured during evaluation stay valid.
         context.evaluateScript("""
         globalThis.video = {
           isPlaying: true, rate: 1.0, duration: 1e9,
@@ -203,6 +207,10 @@ final class WEScript {
         let overridesObj = WEScript.toJSObject(propertyOverrides)
         context.setObject(overridesObj, forKeyedSubscript: "__wePropOverrides" as NSString)
         context.evaluateScript(WEScript.shimSource)
+        if script.contains("userProperties") {
+            context.objectForKeyedSubscript("engine")?.setObject(Self.userPropertyObject(VecParse.overrides),
+                                                                forKeyedSubscript: "userProperties" as NSString)
+        }
 
         // 2) 去 module 化脚本体,eval 之。eval 后 scriptProperties / update 落在全局。
         let body = WEScript.stripModuleSyntax(script)
@@ -746,8 +754,116 @@ final class WEScript {
         //   readLayerWrites() 读回**仅被脚本写过**的字段、按 id 应用到目标层(见调用方)。
     }
 
+    func setHiddenEffects(_ names: [String], layerID: Int) {
+        guard !names.isEmpty,
+              let layer = context.objectForKeyedSubscript("__layers")?.objectForKeyedSubscript(String(layerID)),
+              layer.isObject else { return }
+        layer.setObject(names, forKeyedSubscript: "_hiddenEffects" as NSString)
+    }
+
+    /// Install property values before init. Cross-layer controllers can read defaults even
+    /// when the user has not edited any sliders.
+    private static func userPropertyObject(_ values: [String: WallpaperProperty.Value]) -> [String: Any] {
+        var properties: [String: Any] = [:]
+        for (key, value) in values {
+            switch value {
+            case .bool(let v): properties[key] = v
+            case .number(let v): properties[key] = v
+            case .string(let v): properties[key] = v
+            case .color(let v): properties[key] = [Double(v.x), Double(v.y), Double(v.z)]
+            }
+        }
+        return properties
+    }
+
+    func setUserProperties(_ values: [String: WallpaperProperty.Value]) {
+        context.objectForKeyedSubscript("engine")?.setObject(Self.userPropertyObject(values), forKeyedSubscript: "userProperties" as NSString)
+    }
+
+    /// Run the initial selection before creating AVPlayers. Only registered video
+    /// variants of hidden templates can reuse their source's rendering slot.
+    func selectStartupVideoModels() -> [Int: String] {
+        guard createsVideoCopies else { return [:] }
+        context.setObject(true, forKeyedSubscript: "__selectingVideo" as NSString)
+        defer { context.setObject(false, forKeyedSubscript: "__selectingVideo" as NSString) }
+        _ = runBool(current: true, simTime: 0, frametime: 0)
+        guard !didFail,
+              let paths = context.objectForKeyedSubscript("__videoModels")?.toDictionary() as? [String: String]
+        else { return [:] }
+        var result: [Int: String] = [:]
+        for (key, path) in paths {
+            if let id = Int(key) { result[id] = path }
+        }
+        return result
+    }
+
+    /// Each layer owns its own clock. The JS blocks never capture the script or render engine.
+    func bindVideo(_ video: SceneVideoPlayback, layerID: Int) {
+        guard usesVideoTextures,
+              let layer = context.objectForKeyedSubscript("__layers")?.objectForKeyedSubscript(String(layerID)),
+              layer.isObject else { return }
+        let read: @convention(block) (String) -> Double = { [weak video] field in
+            guard let video else { return 0 }
+            switch field {
+            case "duration": return video.duration
+            case "time": return video.currentTime
+            case "rate": return video.playbackRate
+            default: return video.isPlaying ? 1 : 0
+            }
+        }
+        let write: @convention(block) (String, Double) -> Void = { [weak video] key, value in
+            guard let video, value.isFinite else { return }
+            switch key {
+            case "time": video.seek(seconds: value)
+            case "rate": video.playbackRate = value
+            case "play": video.setPlaying(value != 0)
+            default: break
+            }
+        }
+        let factory = context.evaluateScript("""
+        (function(read, write) {
+          return {
+            get duration() { return read('duration'); },
+            get rate() { return read('rate'); },
+            set rate(v) { write('rate', Number(v)); },
+            isPlaying() { return read('playing') !== 0; },
+            getCurrentTime() { return read('time'); },
+            setCurrentTime(v) { write('time', Number(v)); },
+            setRate(v) { this.rate = v; },
+            play() { write('play', 1); },
+            pause() { write('play', 0); },
+            stop() { this.pause(); this.setCurrentTime(0); }
+          };
+        })
+        """)
+        guard let proxy = factory?.call(withArguments: [read, write]) else { return }
+        if let copy = layer.objectForKeyedSubscript("_copy"), copy.isObject {
+            copy.setObject(proxy, forKeyedSubscript: "_video" as NSString)
+            copy.setObject(false, forKeyedSubscript: "_unbound" as NSString)
+        } else {
+            layer.setObject(proxy, forKeyedSubscript: "_video" as NSString)
+        }
+        if let own = context.objectForKeyedSubscript("thisLayer"),
+           own.objectForKeyedSubscript("id")?.toNumber()?.intValue == layerID {
+            own.setObject(proxy, forKeyedSubscript: "_video" as NSString)
+            context.evaluateScript("""
+            (function(v, p) {
+              if (!v || typeof v !== 'object') return;
+              Object.defineProperties(v, {
+                isPlaying: {configurable:true, get: () => p.isPlaying()},
+                duration: {configurable:true, get: () => p.duration},
+                rate: {configurable:true, get: () => p.rate, set: r => p.rate = r}
+              });
+              for (const key of ['play','pause','stop','getCurrentTime','setCurrentTime','setRate'])
+                v[key] = p[key].bind(p);
+            })(globalThis.video, thisLayer._video)
+            """)
+        }
+    }
+
     /// 一层被脚本写过的属性(跨层写回)。只含脚本**确实写过**的字段(其余 nil → 不动目标层)。
     struct LayerWrite {
+        var effects: [String: Bool] = [:]
         var visible: Bool? = nil
         var alpha: Float? = nil
         var color: SIMD3<Float>? = nil
@@ -776,13 +892,14 @@ final class WEScript {
         for (k, e) in obj {
             guard let id = Int(k) else { continue }
             var w = LayerWrite()
+            w.effects = e["fx"] as? [String: Bool] ?? [:]
             if let b = e["v"] as? NSNumber { w.visible = b.boolValue }
             if let a = e["al"] as? NSNumber, a.floatValue.isFinite { w.alpha = a.floatValue }
             w.color = vec3(e["c"])
             w.origin = vec3(e["o"])
             w.scale = vec3(e["s"])
             w.angles = vec3(e["an"])
-            if w.visible != nil || w.alpha != nil || w.color != nil || w.origin != nil || w.scale != nil || w.angles != nil {
+            if !w.effects.isEmpty || w.visible != nil || w.alpha != nil || w.color != nil || w.origin != nil || w.scale != nil || w.angles != nil {
                 out[id] = w
             }
         }
@@ -801,10 +918,11 @@ final class WEScript {
     func applyUserProperties(_ changedUserNames: [String]) {
         guard hasApplyUserProperties, !changedUserNames.isEmpty,
               let fn = context.objectForKeyedSubscript("applyUserProperties"), fn.isObject else { return }
-        // changedUserProperties:WE 传 {userName: value} 形;脚本(Dock)只用 hasOwnProperty(name)/startsWith('show_'),
-        // 不读 value → 这里传值为 true 的占位对象即可触发其 needsReset/needsIconVisibilityUpdate 分支。
+        // changedUserProperties 使用 {userName: value} 形式。
+        // 视频控制器读取真实的属性值。仅在没有属性定义时沿用旧脚本的 true 占位。
         var changed: [String: Any] = [:]
-        for n in changedUserNames { changed[n] = true }
+        let properties = context.objectForKeyedSubscript("engine")?.objectForKeyedSubscript("userProperties")?.toDictionary()
+        for n in changedUserNames { changed[n] = properties?[n] ?? true }
         _ = fn.call(withArguments: [changed])
     }
 
@@ -936,7 +1054,7 @@ final class WEScript {
             engine.setObject(frame, forKeyedSubscript: "frametime" as NSString)
             // timeOfDay:lwe(EngineObject.cpp:31)= g_Daytime;WallpaperApplication.cpp:870 g_Daytime = (tm_hour*60 + tm_min)/(24*60)
             // —— **分钟粒度、不含秒**,且与 effect 链的 g_Daytime 同公式。之前含秒的 /86400 是自创偏差。
-            let c = Calendar.current.dateComponents([.hour, .minute], from: Date())
+            let c = Calendar.current.dateComponents([.hour, .minute], from: Self.frameDate ?? Date())
             let dayMinutes = Double((c.hour ?? 0) * 60 + (c.minute ?? 0))
             engine.setObject(dayMinutes / 1440.0, forKeyedSubscript: "timeOfDay" as NSString)
         }
@@ -1076,8 +1194,19 @@ final class WEScript {
         t.origin.x, t.origin.y, t.origin.z, 1
       ] };
     };
-    // 图层脚本期望从 thisLayer 取得控制对象。当前 VideoTexture 仍由宿主连续播放，
-    // 因此这里只提供不抛异常的兼容控制面；真实剪辑/暂停/倍速仍由审计列为缺口。
+    // 未绑定播放器的普通模板保留兼容接口。视频控制器加载时允许查询返回 null。
+    // A script can cache thisLayer.getVideoTexture() at module load, before
+    // AVFoundation is ready. Resolve the player at call time in that case.
+    globalThis.__weTemplateVideo = {
+      get duration() { return (thisLayer._video || __weVideoStub).duration; },
+      get rate() { return (thisLayer._video || __weVideoStub).rate; },
+      set rate(r) { (thisLayer._video || __weVideoStub).rate = r; }
+    };
+    for (const method of ['play','pause','stop','isPlaying','getCurrentTime','setCurrentTime','setRate']) {
+      __weTemplateVideo[method] = function(...args) {
+        return (thisLayer._video || __weVideoStub)[method](...args);
+      };
+    }
     globalThis.__weVideoStub = {
       duration: 1e9, rate: 1,
       isPlaying: function(){ return 1; },
@@ -1239,6 +1368,11 @@ final class WEScript {
       runtime: 0,
       frametime: 0,
       timeOfDay: 0,
+      userProperties: {},
+      registerAsset(path) {
+        if (typeof path === 'string' && path.length > 0)
+          (this.__assets || (this.__assets = new Set())).add(path);
+      },
       canvasSize: { x: 1920, y: 1080 },
       mouseSize: { x: 64, y: 64 },
       AUDIO_RESOLUTION_16: 16,
@@ -1270,7 +1404,7 @@ final class WEScript {
       getParent() { return null; },
       getTransformMatrix() { return __weGetTransformMatrix(this); },
       getAnimation() { return __weAnimationStub; },
-      getVideoTexture() { return __weVideoStub; },
+      getVideoTexture() { return this._video || __weVideoStub; },
       getTextureAnimation() { return __weAnimationStub; },
       getMaterial() { return null; }
     };
@@ -1291,7 +1425,7 @@ final class WEScript {
       },
       getTransformMatrix() { return __weGetTransformMatrix(this); },
       getAnimation() { return __weAnimationController; },
-      getVideoTexture() { return __weVideoStub; },
+      getVideoTexture() { return __weTemplateVideo; },
       getTextureAnimation() { return __weAnimationStub; },
       getMaterial() { return null; }
     };
@@ -1316,7 +1450,23 @@ final class WEScript {
       enumerateLayers() { return []; },
       // 模板层 thisLayer 的索引基准。脚本只用其相对关系(getLayerIndex→sortLayer),返回稳定占位即可。
       getLayerIndex(layer) { return 0; },
+      getInitialLayerConfig(name) {
+        const layer = this.getLayer(name);
+        const def = (globalThis.__weLayerDefs || []).find(d => d.id === layer.id);
+        if (!def) return {};
+        return Object.assign({}, def, { __template: layer.id });
+      },
+      destroyLayer(layer) {
+        if (layer && layer._template) {
+          layer.visible = false;
+          if (layer._template._copy === layer) delete layer._template._copy;
+        }
+      },
       createLayer(modelPath) {
+        if (modelPath && typeof modelPath === 'object' && modelPath.__template !== undefined &&
+            typeof globalThis.__newVideoCopy === 'function') {
+          return globalThis.__newVideoCopy(modelPath);
+        }
         var obj = globalThis.__makeDynamicLayer(modelPath);
         globalThis.__createdLayers.push(obj);
         return obj;
@@ -1403,7 +1553,22 @@ final class WEScript {
                   getTransformMatrix: function(){ return __weGetTransformMatrix(this); },
                   getAnimation: function(){ return __weAnimationStub; },
                   getMaterial: function(){ return null; },
-                  getVideoTexture: function(){ return __weVideoStub; },
+                  getVideoTexture: function(){
+                    if (globalThis.__selectingVideo || this._unbound) return null;
+                    return this._video || __weVideoStub;
+                  },
+                  getEffect: function(name) {
+                    if (!this._effects) this._effects = Object.create(null);
+                    if (!this._effects[name]) {
+                      const hidden = this._hiddenEffects || (this._template && this._template._hiddenEffects) || [];
+                      this._effects[name] = {
+                        _initial: !hidden.includes(name), _write: null,
+                        get visible() { return this._write === null ? this._initial : this._write; },
+                        set visible(v) { this._write = !!v; }
+                      };
+                    }
+                    return this._effects[name];
+                  },
                   getTextureAnimation: function(){ return __weAnimationStub; },
                   play: function(){ if (typeof __wePlaySoundLayer === 'function') __wePlaySoundLayer(this.id); },
                   pause: function(){}, stop: function(){} };
@@ -1423,6 +1588,19 @@ final class WEScript {
         if (obj.name) layers[obj.name] = obj; // name 键(非空时)
         list.push(obj);
       }
+      globalThis.__videoModels = Object.create(null);
+      globalThis.__newVideoCopy = function(config) {
+        const base = layers[String(config.__template)];
+        const copy = mk(Object.assign({}, config, {id: config.__template}));
+        copy._unbound = true;
+        if (globalThis.__selectingVideo && base && !base._baseVisible && !base._copy &&
+            engine.__assets && engine.__assets.has(config.image)) {
+          copy._template = base;
+          base._copy = copy;
+          globalThis.__videoModels[String(base.id)] = config.image;
+        }
+        return copy;
+      };
       globalThis.__layers = layers;
       globalThis.__layerList = list;
       if (!globalThis.thisScene) globalThis.thisScene = {};
@@ -1430,6 +1608,12 @@ final class WEScript {
         var key = String(name);
         return (globalThis.__layers && globalThis.__layers[key]) ? globalThis.__layers[key] : globalThis.__missingLayer;
       };
+      thisLayer.getEffect = function(name) {
+        const owner = layers[String(this.id)];
+        return owner ? owner.getEffect(name) : null;
+      };
+      engine.getObjectByName = engine.getObjectById = thisScene.getObjectByName =
+        thisScene.getObjectById = thisScene.getLayer;
       globalThis.thisScene.enumerateLayers = function() {
         return globalThis.__layerList || [];
       };
@@ -1437,7 +1621,8 @@ final class WEScript {
       globalThis.thisScene.getLayerIndex = function(layer) {
         var l = globalThis.__layerList || [];
         for (var i = 0; i < l.length; i++) {
-          if (l[i] === layer || (layer && l[i] && l[i].id === layer.id)) return i;
+          if (l[i] === layer || (layer && l[i] && l[i].id === layer.id) ||
+              (typeof layer === 'string' && l[i].name === layer)) return i;
         }
         return 0;
       };
@@ -1451,14 +1636,23 @@ final class WEScript {
       var out={}; var L=globalThis.__layers||{}; var seen={};
       function v3(o){ return o ? [+o.x||0,+o.y||0,+o.z||0] : null; }
       for(var k in L){ var o=L[k]; if(!o||o.id==null||seen[o.id])continue; seen[o.id]=1;
+        if (o._copy) o = o._copy;
         var e={};
+        if(o._effects) {
+          for (var name in o._effects) {
+            var effect = o._effects[name];
+            if (effect._write === null) continue;
+            if (!e.fx) e.fx = Object.create(null);
+            e.fx[name] = effect._write;
+          }
+        }
         if(o._v!==null)  e.v = o._v ? 1 : 0;
         if(o._al!==null) e.al = +o._al;
         if(o._c!==null)  e.c = [+o._c.x||0,+o._c.y||0,+o._c.z||0];
         if(o._o!==null)  e.o = v3(o._o);
         if(o._s!==null)  e.s = v3(o._s);
         if(o._an!==null) e.an = v3(o._an);
-        if(e.v!==undefined||e.al!==undefined||e.c||e.o||e.s||e.an) out[String(o.id)]=e;
+        if(e.v!==undefined||e.al!==undefined||e.c||e.o||e.s||e.an||e.fx) out[String(o.id)]=e;
       }
       return JSON.stringify(out);
     })()
