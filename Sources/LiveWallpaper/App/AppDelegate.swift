@@ -171,7 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 清掉已从列表消失任务的标记(弹窗期间该任务仍在,不会被清)
         cancelAlertShowing = cancelAlertShowing.filter { id in jobs.contains { $0.id == id } }
         for job in jobs {
-            guard case .cancelled = job.state, !cancelAlertShowing.contains(job.id) else { continue }
+            guard job.backend == .steamCMD, case .cancelled = job.state, !cancelAlertShowing.contains(job.id) else { continue }
             cancelAlertShowing.insert(job.id)
             let jobID = job.id
             let jobTitle = job.title
@@ -673,7 +673,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard interactive || !SteamSubscriptionRegistry.skipsAutomaticDownload(dependencyID),
               !downloader.jobs.contains(where: { $0.id == dependencyID && $0.state != .done })
         else { return }
-        downloader.enqueue(id: dependencyID, title: "壁纸模板 · \(dependencyID)")
+        // 仅观察 Steam 随预设安装的依赖，避免在后台新增订阅。
+        downloader.enqueue(id: dependencyID, title: "壁纸模板 · \(dependencyID)",
+                           expectedSteamID64: SteamWebSession.shared.steamID64)
     }
 
     private func observePresetInstallation() {

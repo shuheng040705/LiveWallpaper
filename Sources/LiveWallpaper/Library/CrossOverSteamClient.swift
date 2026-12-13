@@ -1,10 +1,6 @@
-import AppKit
 import Foundation
 
-/// 只读桥接当前壁纸库所属的 CrossOver Steam。
-///
-/// 这里不伪造 Steamworks AppID，也不修改 ACF/VDF；仅在网页已经确认订阅、对应 Steam
-/// 客户端确实在线且账号一致时，观察 Steam 自己的 Workshop 下载。没有接管时由 SteamCMD 回退。
+/// 只读定位 Windows Steam 的工坊目录和进程。LiveWallpaper 可使用独立的本地库。
 enum CrossOverSteamClient {
     struct Context: Equatable {
         let libraryRoot: URL
@@ -84,9 +80,9 @@ enum CrossOverSteamClient {
             helperBase.appendingPathComponent("Steam.app"),
             helperBase.appendingPathComponent("Steam/Steam.app")
         ]
-        guard let helper = helperCandidates.first(where: {
+        let helper = helperCandidates.first(where: {
             fileManager.fileExists(atPath: $0.appendingPathComponent("Contents/Info.plist").path)
-        }) else { return nil }
+        }) ?? helperCandidates[0]
 
         let info = NSDictionary(contentsOf: helper.appendingPathComponent("Contents/Info.plist"))
         if let declaredBottle = info?["CXHelperAppBottleName"] as? String,
@@ -103,24 +99,42 @@ enum CrossOverSteamClient {
         )
     }
 
-    /// 必须在主线程调用：用对应 bottle 的 Steam mini-app 精确识别运行实例。
+    static func candidates(for destination: URL, roots: [URL] = SteamSubscriptions.steamRoots()) -> [URL] {
+        // 如果用户直接把工坊设为库，固定在这个 bottle，避免跨账号复制。
+        if destination.standardizedFileURL.path.contains("/CrossOver/Bottles/"),
+           destination.path.hasSuffix("/steamapps/workshop/content/431960") { return [destination] }
+        var seen = Set<String>()
+        return roots.filter {
+            $0.path.contains("/CrossOver/Bottles/") && seen.insert($0.standardizedFileURL.path).inserted
+        }.map { $0.appendingPathComponent("steamapps/workshop/content/431960", isDirectory: true) }
+    }
+
+    /// 直接用 Wine 启动时没有 mini-app。限定在打开该 bottle 的 steam.exe 的进程中，
+    /// 再匹配进程名，排除同样持有文件的 wineserver。
+    static func steamPID(in context: Context) -> pid_t? {
+        let path = context.steamRoot.appendingPathComponent("steam.exe").path
+        var pids = [pid_t](repeating: 0, count: 64)
+        let bytes = proc_listpidspath(UInt32(PROC_ALL_PIDS), 0, path, 0, &pids,
+                                     Int32(pids.count * MemoryLayout<pid_t>.stride))
+        guard bytes > 0 else { return nil }
+        return pids.prefix(Int(bytes) / MemoryLayout<pid_t>.stride).first { pid in
+            var name = [CChar](repeating: 0, count: 256)
+            return proc_name(pid, &name, 256) > 0 && String(cString: name).lowercased() == "steam.exe"
+        }
+    }
+
     static func activeContext(
-        for libraryRoot: URL,
-        expectedSteamID64: String? = nil,
-        runningApplications: [NSRunningApplication] = NSWorkspace.shared.runningApplications
+        for libraryRoot: URL, expectedSteamID64: String? = nil,
+        roots: [URL] = SteamSubscriptions.steamRoots(),
+        findPID: (Context) -> pid_t? = steamPID
     ) -> ActiveContext? {
-        precondition(Thread.isMainThread)
-        guard let context = context(for: libraryRoot) else { return nil }
-        if let expectedSteamID64, let actual = context.steamID64, expectedSteamID64 != actual {
-            return nil
+        for url in candidates(for: libraryRoot, roots: roots) {
+            guard let context = context(for: url),
+                  expectedSteamID64 == nil || expectedSteamID64 == context.steamID64,
+                  let pid = findPID(context) else { continue }
+            return ActiveContext(context: context, processIdentifier: pid)
         }
-        let app = runningApplications.first { app in
-            if let bundleID = context.helperBundleIdentifier,
-               app.bundleIdentifier == bundleID { return true }
-            return app.bundleURL?.standardizedFileURL == context.helperAppURL
-        }
-        guard let app, !app.isTerminated else { return nil }
-        return ActiveContext(context: context, processIdentifier: app.processIdentifier)
+        return nil
     }
 
     static func processIsRunning(_ pid: pid_t) -> Bool {
@@ -139,7 +153,9 @@ enum CrossOverSteamClient {
             let capped = min(logSize - min(logBaseline, logSize), 1_048_576)
             tail = String(data: (try? handle.read(upToCount: Int(capped))) ?? Data(), encoding: .utf8) ?? ""
         }
-        let targetLines = tail.components(separatedBy: .newlines).filter { $0.contains(id) }
+        let targetLines = tail.components(separatedBy: .newlines).filter {
+            $0.split(whereSeparator: { !$0.isNumber }).contains(Substring(id))
+        }
         let target = !targetLines.isEmpty
         let suspended = targetLines.contains {
             $0.localizedCaseInsensitiveContains("Suspended") ||

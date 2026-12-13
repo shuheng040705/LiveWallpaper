@@ -23,15 +23,21 @@ struct DownloadRow: View {
                     .frame(width: 32, height: 32).background(color.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
                 VStack(alignment: .leading, spacing: 5) {
                     Text(job.title).font(.system(size: 12, weight: .semibold)).lineLimit(2)
-                    Text(status(now: now)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+                    Text(job.backend.rawValue + " · " + status(now: now)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
                 }
                 Spacer(minLength: 0)
                 if active {
-                    action("xmark", help: "取消下载", label: "取消下载：" + job.title) { WorkshopDownloader.shared.requestCancel(id: job.id) }
+                    action("xmark", help: job.backend == .windowsSteam ? "停止等待和导入，Steam 下载仍会继续" : "取消下载", label: "取消下载：" + job.title) { WorkshopDownloader.shared.requestCancel(id: job.id) }
                 } else if case .done = job.state {
                     Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(.green)
                 } else {
-                    action("arrow.clockwise", help: "继续下载", label: "重试下载：" + job.title) { WorkshopDownloader.shared.retry(id: job.id) }
+                    action("arrow.clockwise", help: "继续下载", label: "重试下载：" + job.title) { WorkshopAcquisition.retry(job) }
+                    if job.backend == .windowsSteam && WorkshopDownloader.shared.isSteamCMDAvailable {
+                        Button("用 SteamCMD 重试") {
+                            WorkshopDownloader.shared.enqueue(id: job.id, title: job.title,
+                                                              sizeBytes: job.totalBytes, backend: .steamCMD)
+                        }.controlSize(.small)
+                    }
                     action("trash", help: "移除任务及暂存文件", label: "移除下载：" + job.title) { WorkshopDownloader.shared.remove(id: job.id) }
                 }
             }
@@ -69,7 +75,7 @@ struct DownloadRow: View {
             }
             return "正在接收壁纸文件"
         case .done: return "已加入壁纸库 · " + ByteCountFormatter.string(fromByteCount: job.effectiveTotal, countStyle: .file)
-        case .cancelled: return "已取消"
+        case .cancelled: return job.backend == .windowsSteam ? "已停止等待和导入" : "已取消"
         case .failed: return "下载未完成 · 可继续重试"
         }
     }

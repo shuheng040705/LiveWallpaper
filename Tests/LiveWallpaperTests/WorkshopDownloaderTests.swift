@@ -26,7 +26,7 @@ final class WorkshopDownloaderTests: XCTestCase {
         wait(for: [done], timeout: 3)
     }
 
-    private func makeDownloaderFixture(timeouts: WorkshopDownloader.Timeouts = .init()) throws -> (WorkshopDownloader, URL) {
+    private func makeDownloaderFixture(backend: WorkshopDownloadBackend = .steamCMD, timeouts: WorkshopDownloader.Timeouts = .init()) throws -> (WorkshopDownloader, URL) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let script = root.appendingPathComponent("steamcmd-fixture")
@@ -62,9 +62,34 @@ final class WorkshopDownloaderTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
         let library = root.appendingPathComponent("library")
         try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
-        return (WorkshopDownloader(stagingDirectory: root.appendingPathComponent("cache"), executable: script,
+        return (WorkshopDownloader(backend: backend, stagingDirectory: root.appendingPathComponent("cache"), executable: script,
                                    libraryDirectory: library, account: "fixture", timeouts: timeouts,
                                    loginCacheSource: root.appendingPathComponent("saved")), root)
+    }
+
+    @MainActor
+    func testManualSteamCMDRetryDoesNotSwitchDefault() throws {
+        let (downloader, root) = try makeDownloaderFixture(backend: .windowsSteam)
+        defer { downloader.shutdown(); try? FileManager.default.removeItem(at: root) }
+        let id = "1234567890"
+        let failed = expectation(description: "subscription failed")
+        let completed = expectation(description: "manual SteamCMD job finished")
+        let observer = downloader.$jobs.compactMap { $0.first?.state }.removeDuplicates().sink { state in
+            switch state {
+            case .failed: failed.fulfill()
+            case .done: completed.fulfill()
+            default: break
+            }
+        }
+        downloader.enqueue(id: id, title: id, waitForSubscription: true)
+        downloader.beginReservedDownload(id: id, expectedSteamID64: nil, error: "not authorized")
+        wait(for: [failed], timeout: 2)
+        try Data().write(to: root.appendingPathComponent("release." + id))
+        downloader.enqueue(id: id, title: id, backend: .steamCMD)
+        wait(for: [completed], timeout: 6)
+        observer.cancel()
+        XCTAssertEqual(downloader.backend, .windowsSteam)
+        XCTAssertEqual(downloader.jobs.map(\.backend), [.steamCMD])
     }
 
     @MainActor
@@ -499,7 +524,7 @@ final class WorkshopDownloaderTests: XCTestCase {
         try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
         let account = UserDefaults(suiteName: "com.a55555.livewallpaper")?.string(forKey: "steamAccount")
         guard let account, !account.isEmpty else { throw XCTSkip("真实并发下载需要已登录的下载账号") }
-        let downloader = WorkshopDownloader(stagingDirectory: root, libraryDirectory: library, account: account)
+        let downloader = WorkshopDownloader(backend: .steamCMD, stagingDirectory: root, libraryDirectory: library, account: account)
         defer { downloader.shutdown() }
         let titles = ["3820975067": "Phoenix - Halloween", "3829799406": "MeiMei in Snowy Street"]
         let finished = expectation(description: "Two independent SteamCMD downloads reach a terminal state")
@@ -529,7 +554,7 @@ final class WorkshopDownloaderTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("lw-speed-" + UUID().uuidString)
         let library = root.appendingPathComponent("library")
         try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
-        let downloader = WorkshopDownloader(stagingDirectory: root, libraryDirectory: library, account: account)
+        let downloader = WorkshopDownloader(backend: .steamCMD, stagingDirectory: root, libraryDirectory: library, account: account)
         defer { downloader.shutdown() }
         let firstID = "3829782620", secondID = "3829799406"
         let finished = expectation(description: "Two real downloads finish using the same authenticated process")
@@ -688,7 +713,7 @@ final class WorkshopDownloaderTests: XCTestCase {
             throw XCTSkip("仅在 Release 验收时运行")
         }
 
-        let downloader = WorkshopDownloader.shared
+        let downloader = WorkshopDownloader(backend: .steamCMD)
         guard downloader.isSteamCMDAvailable else { throw XCTSkip("未安装 SteamCMD") }
         defer { downloader.shutdown() }
         let probeID = "0"

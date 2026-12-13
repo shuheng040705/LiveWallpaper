@@ -92,7 +92,7 @@ final class SteamBootstrapUpdateTests: XCTestCase {
         done
         """.write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
-        let client = WorkshopDownloader(stagingDirectory: root.appendingPathComponent("cache"), executable: script,
+        let client = WorkshopDownloader(backend: .steamCMD, stagingDirectory: root.appendingPathComponent("cache"), executable: script,
                                         libraryDirectory: library, account: "fixture",
                                         timeouts: .init(login: loginWindow, retryDelay: 0.01))
         defer { client.shutdown() }

@@ -39,11 +39,13 @@ struct SettingsForm: View {
         .task {
             await steamWebSession.resumeRememberedSession()
             subscribedSummary = await SteamSubscriptions.summaryLine()
+            refreshFilesystemStatus()
         }
     }
 
     private func refreshFilesystemStatus() {
         steamCMDAvailable = WorkshopDownloader.shared.isSteamCMDAvailable
+        windowsSteamAvailable = CrossOverSteamClient.activeContext(for: PreferencesStore.shared.libraryRoot, expectedSteamID64: steamWebSession.steamID64) != nil
         libraryPathOK = FileManager.default.fileExists(atPath: libraryPath)
     }
 
@@ -387,19 +389,32 @@ struct SettingsForm: View {
 
     // MARK: - 创意工坊下载
 
+    @State private var windowsSteamAvailable = false
     @State private var steamCMDAvailable = WorkshopDownloader.shared.isSteamCMDAvailable
 
     private var workshopSection: some View {
         Section("创意工坊下载") {
-            row("SteamCMD",
-                steamCMDAvailable ? "已安装,可直接下载工坊壁纸"
-                                  : "未安装(终端:brew install --cask steamcmd)") {
-                Image(systemName: steamCMDAvailable ? "checkmark.circle.fill" : "xmark.circle.fill")
-                    .foregroundStyle(steamCMDAvailable ? .green : .orange)
+            Picker("下载方式", selection: Binding(get: { downloader.backend }, set: downloader.selectBackend)) {
+                ForEach(WorkshopDownloadBackend.allCases, id: \.self) { option in
+                    Text(option.rawValue).tag(option)
+                }
             }
-            row("SteamCMD 下载账号",
-                steamDownloadStatus) {
-                Button(steamAccount == nil ? "登录" : "重新登录") { showSteamLogin = true }
+            if downloader.backend == .windowsSteam {
+                row("Wallpaper Engine 工坊", "用相同账号登录 Steam 社区和 CrossOver 的 Windows Steam。下载完成后自动加入当前壁纸库，不会自动切换到 SteamCMD。") {
+                    Text(windowsSteamAvailable ? "已检测到客户端" : "请检查客户端和账号")
+                        .foregroundStyle(windowsSteamAvailable ? .green : .orange)
+                }
+            } else {
+                row("SteamCMD",
+                    steamCMDAvailable ? "已安装,可直接下载工坊壁纸"
+                                      : "未安装(终端:brew install --cask steamcmd)") {
+                    Image(systemName: steamCMDAvailable ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        .foregroundStyle(steamCMDAvailable ? .green : .orange)
+                }
+                row("SteamCMD 下载账号",
+                    steamDownloadStatus) {
+                    Button(steamAccount == nil ? "登录" : "重新登录") { showSteamLogin = true }
+                }
             }
             row("Steam 网页订阅授权", steamWebStatus) {
                 if steamWebSession.isChecking {

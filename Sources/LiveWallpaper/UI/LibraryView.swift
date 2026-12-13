@@ -153,6 +153,9 @@ struct LibraryView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshDownloadBackendAvailability()
         }
+        .onReceive(WorkshopDownloader.shared.$backend.receive(on: DispatchQueue.main)) { _ in
+            refreshDownloadBackendAvailability()
+        }
         .onChange(of: tab) { newTab in
             if newTab == .home { refreshDownloadBackendAvailability() }
         }
@@ -490,7 +493,7 @@ struct LibraryView: View {
     }
 
     private func refreshDownloadBackendAvailability() {
-        downloadBackendAvailable = WorkshopDownloader.shared.isAnyDownloadBackendAvailable
+        downloadBackendAvailable = WorkshopDownloader.shared.isSelectedBackendAvailable
     }
 
     private func workshopInLibraryOnAction(_ id: String) -> Bool {
@@ -500,21 +503,15 @@ struct LibraryView: View {
     }
 
     /// 点击工坊推荐卡片/hero:**直接在 app 内订阅 + 下载**该壁纸到本地库(不再跳转创意工坊网页 tab)。
-    /// 走既有 SteamCMD 下载机制(WorkshopDownloader):enqueue 后内部用已配置的 Steam 账号(没配则匿名)
-    /// 登录下载 → 完成移入壁纸库 → FolderWatcher 自动入库刷新。进度/已在库/失败由卡片自身的下载状态展示。
-    /// 失败(无 SteamCMD / 未登录 Steam / 限流等)由 WorkshopDownloader 给出明确文案:
-    ///   - 没装 SteamCMD:这里直接弹窗提示安装(下载根本无法进行)。
-    ///   - 新发布壁纸需登录 Steam 账号:下载会失败并把 reason 写进 job.state(卡片上显示),
-    ///     同时 downloader.loginExpired 置位 → 工坊页/下载管理弹「重新登录」。匿名能下的老壁纸正常完成。
     private func startWorkshopDownload(_ item: WorkshopFeed.Item) {
         // 已在库:无需下载,点击不跳转(保持在首页)。
         if workshopInLibraryOnAction(item.id) { return }
-        let backendOK = WorkshopDownloader.shared.isAnyDownloadBackendAvailable
+        let backendOK = WorkshopDownloader.shared.isSelectedBackendAvailable
         downloadBackendAvailable = backendOK
         guard backendOK else {
             let alert = NSAlert()
             alert.messageText = "没有可用的 Steam 下载后端"
-            alert.informativeText = "请先运行当前壁纸库对应的 CrossOver Steam，或在终端安装 SteamCMD：\nbrew install --cask steamcmd"
+            alert.informativeText = WorkshopDownloader.shared.unavailableMessage
             alert.alertStyle = .warning
             alert.addButton(withTitle: "好")
             alert.runModal()
@@ -888,7 +885,7 @@ struct HeroThumbChip: View {
 /// **full-bleed + 完整壁纸**:占满窗口宽度、铺到窗口最顶部(标签栏浮于其上);16:9 框内用 `.fit` 显示
 /// **整张**壁纸(不裁人物/边缘),框内非 16:9 的留白处用同图虚化放大 + 玻璃暗化补底(无死黑边)。
 /// 标题/下载按钮/来源角标用玻璃卡片浮在上面。远程缩略图(CDN)异步加载。
-/// 点击整块或「下载」按钮 → **直接在 app 内订阅 + SteamCMD 下载**(不再跳转创意工坊网页 tab)。
+/// 点击整块或「下载」按钮 → **按当前下载方式订阅并下载**(不再跳转创意工坊网页 tab)。
 struct WorkshopHero: View {
     let item: WorkshopFeed.Item
     var inLibrary: Bool
@@ -997,8 +994,8 @@ struct WorkshopHero: View {
             .buttonStyle(.plain)
             .disabled(!backendAvailable)
             .help(backendAvailable
-                  ? "优先使用 Steam 客户端，必要时回退 SteamCMD"
-                  : "未运行对应 Steam 客户端，且未安装 SteamCMD")
+                  ? "订阅并通过所选下载方式加入壁纸库"
+                  : WorkshopDownloader.shared.unavailableMessage)
         }
     }
 
@@ -1160,7 +1157,7 @@ struct WallpaperCard: View {
 }
 
 /// 创意工坊在线推荐卡片(首页货架用):远程缩略图 + 标题 + 「热门」/「在库」/「下载中」角标。
-/// 点击 → **直接在 app 内订阅 + SteamCMD 下载**到壁纸库(不再跳转工坊网页)。视觉与 WallpaperCard 一致。
+/// 点击 → **按当前下载方式订阅并下载**到壁纸库(不再跳转工坊网页)。视觉与 WallpaperCard 一致。
 struct WorkshopCard: View {
     let item: WorkshopFeed.Item
     var inLibrary: Bool
@@ -1289,7 +1286,7 @@ struct WorkshopCard: View {
         if let r = failedReason { return "下载失败:\(r)(点击重试)" }
         return backendAvailable
             ? "点击订阅并下载到壁纸库"
-            : "未运行对应 Steam 客户端，且未安装 SteamCMD"
+            : WorkshopDownloader.shared.unavailableMessage
     }
 }
 

@@ -1,12 +1,36 @@
 import Foundation
 
-/// 用 SteamCMD 下载 Wallpaper Engine(appid 431960)的创意工坊壁纸。
-/// 实测:匿名即可下载大多数老壁纸、内容为明文、force_install_dir 可控落点。下完安装到
-/// 壁纸库目录,FolderWatcher 自动刷新进库。支持并发(最多同时 maxConcurrent 个)。
-///
-/// 注意:依赖系统装有 steamcmd(brew install --cask steamcmd)。未装时给出提示。
+enum WorkshopDownloadBackend: String, CaseIterable {
+    case windowsSteam = "Windows Steam"
+    case steamCMD = "SteamCMD"
+
+    static let preferenceKey = "workshopDownloadBackend"
+    static func preferred(in defaults: UserDefaults = .standard) -> Self {
+        Self(rawValue: defaults.string(forKey: preferenceKey) ?? "") ?? .windowsSteam
+    }
+}
+
+/// 每个任务固定下载方式。Windows Steam 负责工坊文件，SteamCMD 仅供手动选择。
 final class WorkshopDownloader: ObservableObject {
-    static let shared = WorkshopDownloader()
+    static let shared = WorkshopDownloader(backend: .preferred())
+    @Published private(set) var backend: WorkshopDownloadBackend
+    private let findClient: (URL, String?) -> CrossOverSteamClient.ActiveContext?
+
+    func selectBackend(_ value: WorkshopDownloadBackend) {
+        precondition(Thread.isMainThread)
+        guard backend != value else { return }
+        backend = value
+        UserDefaults.standard.set(value.rawValue, forKey: WorkshopDownloadBackend.preferenceKey)
+        if value == .steamCMD {
+            prewarm()
+        } else {
+            keepsConnectionsAlive = false
+            connectionTimer?.cancel()
+            connectionTimer = nil
+            maintainConnections()
+        }
+    }
+
     private let stagingDirectoryOverride: URL?
     private let executableOverride: URL?
     private let libraryDirectoryOverride: URL?
@@ -21,8 +45,14 @@ final class WorkshopDownloader: ObservableObject {
         var reconnectDelay: TimeInterval = 30
     }
     private let timeouts: Timeouts
-    init(stagingDirectory: URL? = nil, executable: URL? = nil, libraryDirectory: URL? = nil, account: String? = nil,
+    init(backend: WorkshopDownloadBackend = .windowsSteam,
+         findClient: @escaping (URL, String?) -> CrossOverSteamClient.ActiveContext? = {
+             CrossOverSteamClient.activeContext(for: $0, expectedSteamID64: $1)
+         },
+         stagingDirectory: URL? = nil, executable: URL? = nil, libraryDirectory: URL? = nil, account: String? = nil,
          timeouts: Timeouts = Timeouts(), loginCacheSource: URL? = nil) {
+        self.backend = backend
+        self.findClient = findClient
         stagingDirectoryOverride = stagingDirectory
         executableOverride = executable
         libraryDirectoryOverride = libraryDirectory
@@ -53,8 +83,8 @@ final class WorkshopDownloader: ObservableObject {
         var speedSampleTime: Date?
         var phaseStartedAt: Date?
         var phase: Phase = .queued
-        /// true 时先让当前库所属的 CrossOver Steam 接管；未接管/客户端退出才回退 SteamCMD。
-        var preferSteamClient = false
+        var backend: WorkshopDownloadBackend = .windowsSteam
+        var needsSubscription = false
         var expectedSteamID64: String?
 
         enum State: Equatable { case queued, connecting, downloading, done, cancelled, failed(String) }
@@ -179,7 +209,6 @@ final class WorkshopDownloader: ObservableObject {
         let logBaseline: UInt64
         let initialManifest: CrossOverSteamClient.ManifestItemState
     }
-    private var clientRoutes: [String: ClientRoute] = [:]
 
     /// 每个 worker 有独立 HOME、运行目录、输出与进度日志。
     private final class Session {
@@ -252,18 +281,16 @@ final class WorkshopDownloader: ObservableObject {
 
     var isSteamCMDAvailable: Bool { steamcmdPath != nil }
 
-    /// UI 在主线程查询：只有与当前壁纸库同一个 bottle 的 Steam mini-app 在线才算可用。
-    var isCrossOverSteamAvailable: Bool {
-        precondition(Thread.isMainThread)
-        return CrossOverSteamClient.activeContext(
-            for: PreferencesStore.shared.libraryRoot,
-            expectedSteamID64: SteamWebSession.shared.steamID64
-        ) != nil
+    var isSelectedBackendAvailable: Bool {
+        if backend == .steamCMD { return isSteamCMDAvailable }
+        return findClient(libraryDirectoryOverride ?? PreferencesStore.shared.libraryRoot,
+                          SteamWebSession.shared.steamID64) != nil
     }
 
-    var isAnyDownloadBackendAvailable: Bool {
-        precondition(Thread.isMainThread)
-        return isSteamCMDAvailable || isCrossOverSteamAvailable
+    var unavailableMessage: String {
+        backend == .windowsSteam
+            ? "请在 CrossOver 启动 Windows Steam，登录与 Steam 社区相同的账号。也可在设置中手动选择 SteamCMD。"
+            : "请安装 SteamCMD，或在设置中选择 Windows Steam。"
     }
 
     /// Homebrew 的 steamcmd 是两层 shell wrapper。直接运行最终二进制，取消时 SIGTERM 才会
@@ -357,7 +384,7 @@ final class WorkshopDownloader: ObservableObject {
         id: String,
         title: String,
         sizeBytes: Int64 = 0,
-        preferSteamClient: Bool = false,
+        backend override: WorkshopDownloadBackend? = nil,
         expectedSteamID64: String? = nil,
         waitForSubscription: Bool = false
     ) {
@@ -366,11 +393,9 @@ final class WorkshopDownloader: ObservableObject {
             return
         }
         DispatchQueue.main.async {
+            let selected = override ?? self.backend
             if self.libraryDirectoryOverride == nil { SteamSubscriptionRegistry.skipAutomaticDownload(false, id: id) }
-            // 已有同 id 任务时不重复排队 —— 但**失败/取消的任务是刻意保留在列表里的**(见 finish),
-            // 旧代码在这里一律 return,导致首页 hero 的「重试」、工坊卡片点击、详情页「下载」按钮
-            // 对失败任务全部**点了没反应也无提示**(只有下载管理窗口的重试图标走 retry(id:) 才有效)。
-            // → 同 id 若处于可重来的终态(失败/取消),直接转交 retry 复用该条目重新排队。
+            // 复用历史记录，正在下载的同一条目不重复入队。
             if let i = self.jobs.firstIndex(where: { $0.id == id }) {
                 switch self.jobs[i].state {
                 case .done:
@@ -379,57 +404,36 @@ final class WorkshopDownloader: ObservableObject {
                     guard !LocalWallpaperProbe.isReady(at: root.appendingPathComponent(id)) else { return }
                     fallthrough
                 case .failed, .cancelled:
-                    self.jobs[i].preferSteamClient = preferSteamClient
-                    self.jobs[i].expectedSteamID64 = expectedSteamID64
-                    self.retryLocked(index: i, waitForSubscription: waitForSubscription)
+                    self.retryLocked(index: i, waitForSubscription: waitForSubscription,
+                                     backend: selected, expectedSteamID64: expectedSteamID64)
                 default:
                     break   // 正在排队或传输，复用现有任务。
                 }
                 return
             }
             var job = Job(id: id, title: title, totalBytes: sizeBytes)
-            job.preferSteamClient = preferSteamClient
+            job.backend = selected
+            job.needsSubscription = waitForSubscription
             job.expectedSteamID64 = expectedSteamID64
             if waitForSubscription { job.phase = .subscribing }
             self.jobs.append(job)
-            if !waitForSubscription { self.configureClientRoute(for: job) }
             self.pump()
         }
     }
 
-    /// 放行一个正在“订阅”的占位任务。若 Steam 客户端此刻不可用，worker 会自然回退 SteamCMD。
-    func beginReservedDownload(id: String, preferSteamClient: Bool, expectedSteamID64: String?) {
+    func beginReservedDownload(id: String, expectedSteamID64: String?, error: String? = nil) {
         DispatchQueue.main.async {
             guard let i = self.jobs.firstIndex(where: { $0.id == id }),
-                  self.jobs[i].state == .queued,
-                  self.jobs[i].phase == .subscribing else { return }
-            self.jobs[i].preferSteamClient = preferSteamClient
-            self.jobs[i].expectedSteamID64 = expectedSteamID64
-            self.jobs[i].phase = .queued
-            self.configureClientRoute(for: self.jobs[i])
+                  self.jobs[i].state == .queued, self.jobs[i].phase == .subscribing else { return }
+            if let error {
+                self.jobs[i].state = .failed(error)
+            } else {
+                self.jobs[i].needsSubscription = false
+                self.jobs[i].expectedSteamID64 = expectedSteamID64
+                self.jobs[i].phase = .queued
+            }
             self.pump()
         }
-    }
-
-    /// 必须在主线程：在订阅成功/重试时重新绑定当下真实运行的 CrossOver Steam。
-    private func configureClientRoute(for job: Job) {
-        precondition(Thread.isMainThread)
-        var route: ClientRoute?
-        if job.preferSteamClient,
-           let active = CrossOverSteamClient.activeContext(
-               for: PreferencesStore.shared.libraryRoot,
-               expectedSteamID64: job.expectedSteamID64
-           ) {
-            route = ClientRoute(
-                context: active.context,
-                processIdentifier: active.processIdentifier,
-                logBaseline: CrossOverSteamClient.fileSize(active.context.workshopLogURL),
-                initialManifest: CrossOverSteamClient.manifestItemState(active.context, id: job.id)
-            )
-        }
-        lock.lock()
-        if let route { clientRoutes[job.id] = route } else { clientRoutes.removeValue(forKey: job.id) }
-        lock.unlock()
     }
 
     /// 应用运行期间保留三个登录会话。SteamCMD 自身维护网络心跳；这里修复退出/掉线的空闲槽位。
@@ -438,7 +442,7 @@ final class WorkshopDownloader: ObservableObject {
             DispatchQueue.main.async { self.prewarm() }
             return
         }
-        guard !isStopping else { return }
+        guard !isStopping, backend == .steamCMD else { return }
         keepsConnectionsAlive = true
         if connectionTimer == nil {
             let timer = DispatchSource.makeTimerSource(queue: .main)
@@ -484,6 +488,28 @@ final class WorkshopDownloader: ObservableObject {
         precondition(Thread.isMainThread)
         guard !isStopping else { return }
         refreshConnectionStatus()
+        if backend == .windowsSteam {
+            // 手动下载结束或切回 Windows Steam 后释放空闲进程，不打断在途任务。
+            for slot in 0..<maximumConcurrentDownloads where !runningSlots.values.contains(slot)
+                && !maintainingSlots.contains(slot) {
+                lock.lock()
+                let session = sessionPool[slot]
+                lock.unlock()
+                guard let session, session.process != nil else { continue }
+                maintainingSlots.insert(slot)
+                session.group.enter()
+                workerQueue.async {
+                    self.shutdownSession(session, graceful: true)
+                    session.group.leave()
+                    DispatchQueue.main.async {
+                        self.maintainingSlots.remove(slot)
+                        self.pump()
+                        self.maintainConnections()
+                    }
+                }
+            }
+            return
+        }
         guard keepsConnectionsAlive, !authenticationInProgress, !loginExpired, isSteamCMDAvailable,
               maintainingSlots.isEmpty, Date() >= nextConnectionAttempt else { return }
         // 用户排队的下载优先；一次只预连接一个槽位，避免后台登录挤占初始化通道。
@@ -977,7 +1003,7 @@ final class WorkshopDownloader: ObservableObject {
             if jobs[i].state == .queued, jobs[i].phase != .subscribing, !discarding, runningSlots[id] == nil {
                 // During background login a second cold slot cannot initialize until the first
                 // releases startupLock. Leave the job queued so that first session can take it.
-                if !maintainingSlots.isEmpty, clientRoute(for: id) == nil,
+                if !maintainingSlots.isEmpty, jobs[i].backend == .steamCMD,
                    poolSnapshot[freeSlots[0]].map(sessionIsUsable) != true {
                     continue
                 }
@@ -989,10 +1015,14 @@ final class WorkshopDownloader: ObservableObject {
                 session.group.enter()
                 lock.lock(); sessions[id] = session; lock.unlock()
                 jobs[i].state = .connecting
-                jobs[i].phase = .startingDownloader
+                let job = jobs[i]
+                jobs[i].phase = job.backend == .windowsSteam ? .waitingForSteamClient : .startingDownloader
                 jobs[i].startTime = Date()
                 workerQueue.async {
-                    self.download(id: id, session: session)
+                    switch job.backend {
+                    case .windowsSteam: self.downloadWithSteam(job)
+                    case .steamCMD: self.download(id: id, session: session)
+                    }
                     // 成功后保留登录与 CDN 连接；取消和真正超时已在命令处理路径中关闭。
                     self.lock.lock(); self.sessions.removeValue(forKey: id); self.activeRoots.removeValue(forKey: id); self.lock.unlock()
                     session.group.leave()
@@ -1008,27 +1038,47 @@ final class WorkshopDownloader: ObservableObject {
         ensureLogPolling()   // 有活跃任务就开始抓 content_log 的真实进度
     }
 
+    private func downloadWithSteam(_ job: Job) {
+        let id = job.id
+        let start = Date()
+        let destination = libraryDirectoryOverride ?? PreferencesStore.shared.libraryRoot
+        guard let active = findClient(destination, job.expectedSteamID64) else {
+            finish(id, .failed("请启动 CrossOver 的 Windows Steam，确认与社区账号一致后重试"))
+            return
+        }
+        let route = ClientRoute(
+            context: active.context, processIdentifier: active.processIdentifier,
+            logBaseline: CrossOverSteamClient.fileSize(active.context.workshopLogURL),
+            initialManifest: CrossOverSteamClient.manifestItemState(active.context, id: id)
+        )
+        Log.write("WorkshopDownloader \(id): Windows Steam · \(active.context.bottleName)")
+        switch waitForCrossOverSteam(id: id, route: route) {
+        case .completed(let bytes):
+            guard !isCancelled(id) else { finish(id, .cancelled); return }
+            let source = active.context.itemURL(id)
+            if destination.resolvingSymlinksInPath().path != active.context.libraryRoot.resolvingSymlinksInPath().path {
+                setPhase(id, .installing, state: .downloading)
+                do {
+                    try installDownloaded(from: source.path, id: id, destination: destination, verifySize: bytes)
+                } catch {
+                    if isCancelled(id) { finish(id, .cancelled); return }
+                    finish(id, .failed("Windows Steam 已下载，导入失败：\(error.localizedDescription)"))
+                    return
+                }
+            }
+            Log.write("WorkshopDownloader \(id): Windows Steam 已完成，壁纸已入库")
+            finish(id, .done, bytes: bytes, elapsed: Date().timeIntervalSince(start))
+        case .cancelled: finish(id, .cancelled)
+        case .failed(let reason):
+            Log.write("WorkshopDownloader \(id): Windows Steam — \(reason)")
+            finish(id, .failed(reason))
+        }
+    }
+
     private func download(id: String, session: Session) {
         let t0 = Date()
-        if let route = clientRoute(for: id) {
-            switch waitForCrossOverSteam(id: id, route: route) {
-            case .completed(let bytes):
-                Log.write("WorkshopDownloader \(id): CrossOver Steam 完成并通过 ACF/目录双重校验")
-                finish(id, .done, bytes: bytes, elapsed: Date().timeIntervalSince(t0))
-                return
-            case .cancelled:
-                finish(id, .cancelled)
-                return
-            case .fallback(let reason):
-                Log.write("WorkshopDownloader \(id): CrossOver 未接管，回退独立 SteamCMD — \(reason)")
-            case .failed(let reason):
-                Log.write("WorkshopDownloader \(id): CrossOver 已接管但未完成 — \(reason)")
-                finish(id, .failed(reason))
-                return
-            }
-        }
         guard steamcmdPath != nil else {
-            finish(id, .failed("Steam 客户端未接管，且未安装 SteamCMD")); return
+            finish(id, .failed("未安装 SteamCMD")); return
         }
         do { try prepareItem(id, in: session) }
         catch { finish(id, .failed("恢复下载暂存失败：\(error.localizedDescription)")); return }
@@ -1112,16 +1162,15 @@ final class WorkshopDownloader: ObservableObject {
 
     private enum CrossOverWaitResult {
         case completed(bytes: Int64)
-        case fallback(String)
         case failed(String)
         case cancelled
     }
 
     /// workerQueue 专用。只读观察 CrossOver Steam，不伪装 WE 的 AppID、不改 ACF。
-    /// 20 秒内没有任何单项接管证据才安全回退；一旦 Steam 已接管就绝不并行写同一个库。
+    /// 等待订阅同步。超时只提示用户，不会自行切换到另一个下载器。
     private func waitForCrossOverSteam(id: String, route: ClientRoute) -> CrossOverWaitResult {
         setPhase(id, .waitingForSteamClient, state: .connecting)
-        let claimDeadline = Date().addingTimeInterval(20)
+        let claimDeadline = Date().addingTimeInterval(90)
         let ownedDeadline = Date().addingTimeInterval(30 * 60)
         // 历史清单里有记录不代表客户端接管了本次下载。必须观察本次日志或清单变化。
         var claimed = false
@@ -1149,7 +1198,7 @@ final class WorkshopDownloader: ObservableObject {
             }
 
             if !CrossOverSteamClient.processIsRunning(route.processIdentifier) {
-                return .fallback("对应 Steam 客户端已退出")
+                return .failed("对应 Steam 客户端已退出")
             }
             if claimed {
                 setPhase(
@@ -1171,11 +1220,11 @@ final class WorkshopDownloader: ObservableObject {
                 if final.isComplete { continue }
                 if !final.targetMentionedAfterBaseline,
                    final.manifestState == route.initialManifest {
-                    return .fallback("20 秒内未发现该条目的队列或清单变化")
+                    return .failed("Windows Steam 90 秒内未同步此项，请检查工坊订阅和下载队列后重试")
                 }
                 claimed = true
             }
-            Thread.sleep(forTimeInterval: 0.5)
+            Thread.sleep(forTimeInterval: consecutiveComplete > 0 ? 0.25 : 1.5)
         }
         return .cancelled
     }
@@ -1297,12 +1346,23 @@ final class WorkshopDownloader: ObservableObject {
     }
 
     /// 先在目标卷准备完整副本，再切换库目录。失败时恢复用户原有的壁纸。
-    private func installDownloaded(from downloaded: String, id: String) throws {
-        let dest = (libraryDirectoryOverride ?? PreferencesStore.shared.libraryRoot).appendingPathComponent(id)
+    private func installDownloaded(from downloaded: String, id: String, destination: URL? = nil,
+                                   verifySize: Int64? = nil) throws {
+        let root = destination ?? libraryDirectoryOverride ?? PreferencesStore.shared.libraryRoot
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let dest = root.appendingPathComponent(id)
         let fm = FileManager.default
         let pending = dest.deletingLastPathComponent().appendingPathComponent(".installing-" + UUID().uuidString)
         defer { try? fm.removeItem(at: pending) }
         try WorkshopInstallCache.copyToLibrary(from: downloaded, to: pending)
+        if let verifySize {
+            guard LocalWallpaperProbe.isReady(at: pending),
+                  verifySize == 0 || CrossOverSteamClient.directoryContentSize(pending) == verifySize else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            guard !isCancelled(id) else { throw CocoaError(.userCancelled) }
+            if LocalWallpaperProbe.isReady(at: dest) { return }
+        }
         var parked: URL?
         do {
             if fm.fileExists(atPath: dest.path) {
@@ -1671,7 +1731,7 @@ final class WorkshopDownloader: ObservableObject {
             }
             if !keepAlive {
                 self.authenticationInProgress = false
-                if success {
+                if success && self.backend == .steamCMD {
                     self.prewarm()
                 } else {
                     self.pump()
@@ -1691,6 +1751,7 @@ final class WorkshopDownloader: ObservableObject {
     private func setPhase(_ id: String, _ phase: Job.Phase, state: Job.State? = nil) {
         DispatchQueue.main.async {
             guard let i = self.jobs.firstIndex(where: { $0.id == id }) else { return }
+            if self.jobs[i].phase == phase && (state == nil || state == self.jobs[i].state) { return }
             if self.jobs[i].phase != phase { self.jobs[i].phaseStartedAt = Date() }
             self.jobs[i].phase = phase
             if let state { self.jobs[i].state = state }
@@ -1704,12 +1765,15 @@ final class WorkshopDownloader: ObservableObject {
         clearTracking(id)
         DispatchQueue.main.async {
             if let i = self.jobs.firstIndex(where: { $0.id == id }) {
-                self.jobs[i].state = s
+                // 一次发布最终状态，避免同一个完成事件触发多次入库扫描。
+                var job = self.jobs[i]
+                job.state = s
                 if case .done = s {
-                    self.jobs[i].phase = .installing
-                    if bytes > 0 { self.jobs[i].totalBytes = bytes }   // steamcmd 报的真实大小
-                    self.jobs[i].elapsed = elapsed                     // 真实耗时 → avgSpeedMBps 真实平均速度
+                    job.phase = .installing
+                    if bytes > 0 { job.totalBytes = bytes }
+                    job.elapsed = elapsed
                 }
+                self.jobs[i] = job
             }
             self.pump()   // 有空位就启动下一个
             // 保留本次会话的完成记录，由下载中心手动清除。
@@ -1814,34 +1878,20 @@ final class WorkshopDownloader: ObservableObject {
         }
     }
 
-    /// 重新下载一个失败/取消的任务:清掉进度与状态,重新排队。
-    func retry(id: String) {
-        DispatchQueue.main.async {
-            guard let i = self.jobs.firstIndex(where: { $0.id == id }) else { return }
-            self.retryLocked(index: i)
-        }
-    }
-
-    /// retry 的实现体。**必须在主线程调用**(jobs 只在主线程读写)。
-    /// 抽出来是为了让 enqueue 对「同 id 的失败/取消任务」也能走重下,而不是被去重直接丢弃。
-    private func retryLocked(index i: Int, waitForSubscription: Bool = false) {
-        let id = jobs[i].id
-        if libraryDirectoryOverride == nil { SteamSubscriptionRegistry.skipAutomaticDownload(false, id: id) }
-        if runningSlots[id] != nil {
-            lock.lock(); let session = sessions[id]; lock.unlock()
-            if let session { session.group.notify(queue: .main) { self.retry(id: id) } }
-            else { DispatchQueue.main.async { self.retry(id: id) } }
-            return
-        }
+    /// 在主线程重新入队。pump 在前一项释放同 ID 的槽位后才会启动下载。
+    private func retryLocked(index i: Int, waitForSubscription: Bool,
+                             backend: WorkshopDownloadBackend, expectedSteamID64: String?) {
         var j = jobs[i]
+        j.backend = backend
+        j.expectedSteamID64 = expectedSteamID64
         j.attempt = 1
         j.state = .queued; j.startTime = nil; j.elapsed = 0
+        j.needsSubscription = waitForSubscription
         j.phase = waitForSubscription ? .subscribing : .queued
         j.downloadedBytes = 0; j.logTotal = 0
         j.liveSpeedMBps = 0; j.lastSampleTime = nil; j.speedSampleTime = nil; j.phaseStartedAt = nil
         jobs[i] = j
         lock.lock(); cancelledSet.remove(j.id); lock.unlock()
-        if !waitForSubscription { configureClientRoute(for: j) }
         pump()
     }
 
@@ -1869,7 +1919,7 @@ final class WorkshopDownloader: ObservableObject {
         switch state { case .queued, .connecting, .downloading: return true; default: return false }
     }
     private func ensureLogPolling() {
-        guard logTimer == nil, jobs.contains(where: { Self.isActive($0.state) }) else { return }
+        guard logTimer == nil, jobs.contains(where: { $0.backend == .steamCMD && Self.isActive($0.state) }) else { return }
         let timer = DispatchSource.makeTimerSource(queue: logQueue)
         timer.schedule(deadline: .now() + 0.2, repeating: 0.4)
         timer.setEventHandler { [weak self] in self?.pollLog() }
@@ -2000,12 +2050,7 @@ final class WorkshopDownloader: ObservableObject {
     private func clearTracking(_ id: String) {
         lock.lock()
         processes.removeValue(forKey: id)
-        clientRoutes.removeValue(forKey: id)
         cancelledSet.remove(id)
         lock.unlock()
-    }
-    private func clientRoute(for id: String) -> ClientRoute? {
-        lock.lock(); defer { lock.unlock() }
-        return clientRoutes[id]
     }
 }

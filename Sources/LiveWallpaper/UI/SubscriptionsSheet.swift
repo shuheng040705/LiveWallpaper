@@ -88,7 +88,7 @@ final class SubscriptionsModel: ObservableObject {
     func downloadSelected() {
         let todo = rows.filter { $0.selected && !$0.isInstalled }
         for r in todo {
-            WorkshopDownloader.shared.enqueue(id: r.id, title: r.title)
+            WorkshopAcquisition.start(id: r.id, title: r.title, subscriptionConfirmed: true)
         }
         if !todo.isEmpty {
             NotificationCenter.default.post(name: .showDownloads, object: nil)
