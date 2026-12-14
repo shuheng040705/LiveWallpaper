@@ -3,7 +3,7 @@ import SwiftUI
 /// 单项真实进度；错误保持可见，取消、重试只作用于这一项。
 struct DownloadRow: View {
     let job: WorkshopDownloader.Job
-    private let accent = Color(red: 0.35, green: 0.82, blue: 0.91)
+    private let accent = Color.accentColor
     private var active: Bool { WorkshopDownloader.isActive(job.state) }
     @ViewBuilder
     var body: some View {
@@ -32,7 +32,7 @@ struct DownloadRow: View {
                     Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(.green)
                 } else {
                     action("arrow.clockwise", help: "继续下载", label: "重试下载：" + job.title) { WorkshopAcquisition.retry(job) }
-                    if job.backend == .windowsSteam && WorkshopDownloader.shared.isSteamCMDAvailable {
+                    if job.backend != .steamCMD && WorkshopDownloader.shared.isSteamCMDAvailable {
                         Button("用 SteamCMD 重试") {
                             WorkshopDownloader.shared.enqueue(id: job.id, title: job.title,
                                                               sizeBytes: job.totalBytes, backend: .steamCMD)
@@ -42,7 +42,7 @@ struct DownloadRow: View {
                 }
             }
             if active {
-                if job.state == .queued { Capsule().fill(.white.opacity(0.08)).frame(height: 4) }
+                if job.state == .queued { Capsule().fill(.primary.opacity(0.08)).frame(height: 4) }
                 else { ProgressView(value: job.fraction).controlSize(.small).tint(accent) }
                 HStack {
                     Text(job.fraction.map { String(format: "%d%%", Int($0 * 100)) } ?? job.compactStatus)
@@ -54,12 +54,12 @@ struct DownloadRow: View {
             if case .failed(let error) = job.state {
                 Text(error).font(.system(size: 10)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
-        }.padding(14).background(.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.065)))
+        }.padding(14).background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.065)))
     }
     private func action(_ icon: String, help: String, label: String, run: @escaping () -> Void) -> some View {
         Button(action: run) { Image(systemName: icon).font(.system(size: 11)).frame(width: 25, height: 25)
-                .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 7)) }
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 7)) }
             .buttonStyle(.plain).foregroundStyle(.secondary).help(help).accessibilityLabel(label)
     }
     private func status(now: Date) -> String {

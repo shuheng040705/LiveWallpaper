@@ -18,8 +18,18 @@ enum AppActivationPolicy {
 
     /// 常规窗口显示时调用(可重复调用,同一窗口只计一次)。
     static func windowOpened(_ window: NSWindow) {
-        openWindows.insert(ObjectIdentifier(window))
+        if openWindows.insert(ObjectIdentifier(window)).inserted {
+            window.appearance = AppAppearance.saved().name.flatMap(NSAppearance.init(named:))
+        }
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+    }
+
+    // Only style registered UI windows. Desktop web wallpapers inherit the system scheme.
+    static func updateAppearance(_ selection: AppAppearance) {
+        let appearance = selection.name.flatMap(NSAppearance.init(named:))
+        for window in NSApp.windows where openWindows.contains(ObjectIdentifier(window)) {
+            window.appearance = appearance
+        }
     }
 
     /// 常规窗口关闭时调用。仅当**再无**已登记窗口时才降回 `.accessory`。

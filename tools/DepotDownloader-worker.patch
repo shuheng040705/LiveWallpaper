@@ -1,0 +1,135 @@
+diff --git a/DepotDownloader/CDNClientPool.cs b/DepotDownloader/CDNClientPool.cs
+index f5a5781..8924916 100644
+--- a/DepotDownloader/CDNClientPool.cs
++++ b/DepotDownloader/CDNClientPool.cs
+@@ -33,6 +33,8 @@ namespace DepotDownloader
+         {
+             var servers = await this.steamSession.steamContent.GetServersForSteamPipe();
+ 
++            this.servers.Clear();
++            nextServer = 0;
+             ProxyServer = servers.Where(x => x.UseAsProxy).FirstOrDefault();
+ 
+             var weightedCdnServers = servers
+diff --git a/DepotDownloader/ContentDownloader.cs b/DepotDownloader/ContentDownloader.cs
+index 967cc49..c6a3def 100644
+--- a/DepotDownloader/ContentDownloader.cs
++++ b/DepotDownloader/ContentDownloader.cs
+@@ -409,7 +409,8 @@ namespace DepotDownloader
+ 
+         public static async Task DownloadAppAsync(uint appId, List<(uint depotId, ulong manifestId)> depotManifestIds, string branch, string os, string arch, string language, bool lv, bool isUgc)
+         {
+-            cdnPool = new CDNClientPool(steam3, appId);
++            // A worker serves only one app. Keep the HTTP pool, refresh server choices per job.
++            cdnPool ??= new CDNClientPool(steam3, appId);
+ 
+             // Load our configuration data containing the depots currently installed
+             var configPath = Config.InstallDirectory;
+diff --git a/DepotDownloader/Program.cs b/DepotDownloader/Program.cs
+index 26b7f16..b7cec39 100644
+--- a/DepotDownloader/Program.cs
++++ b/DepotDownloader/Program.cs
+@@ -166,6 +166,39 @@ namespace DepotDownloader
+                 return 1;
+             }
+ 
++            // LiveWallpaper 2026-12: one private stdin pipe, one account and
++            // staging root per process. Only accept numeric Workshop IDs.
++            if (HasParameter(args, "-lw-worker"))
++            {
++                if (appId != 431960 || username == null || password != null ||
++                    !ContentDownloader.Config.RememberPassword || !Console.IsInputRedirected)
++                    return 1;
++                var root = ContentDownloader.Config.InstallDirectory;
++                if (!Path.IsPathFullyQualified(root) || !InitializeSteam(username, password))
++                    return 1;
++                try
++                {
++                    Console.WriteLine("LW_READY");
++                    while (Console.ReadLine() is string line)
++                    {
++                        if (!ulong.TryParse(line, out var item) || item == 0 || line != item.ToString())
++                            return 1;
++                        ContentDownloader.Config.InstallDirectory = Path.Combine(root, line);
++                        DepotConfigStore.Instance = null;
++                        Console.WriteLine("LW_ITEM");
++                        await ContentDownloader.DownloadPubfileAsync(appId, item).ConfigureAwait(false);
++                        Console.WriteLine("LW_DONE");
++                    }
++                    return 0;
++                }
++                catch (Exception)
++                {
++                    Console.WriteLine("LW_ERROR");
++                    return 1;
++                }
++                finally { ContentDownloader.ShutdownSteam3(); }
++            }
++
+             var pubFile = GetParameter(args, "-pubfile", ContentDownloader.INVALID_MANIFEST_ID);
+             var ugcId = GetParameter(args, "-ugc", ContentDownloader.INVALID_MANIFEST_ID);
+             if (pubFile != ContentDownloader.INVALID_MANIFEST_ID)
+diff --git a/DepotDownloader/Steam3Session.cs b/DepotDownloader/Steam3Session.cs
+index 9104f33..a553a89 100644
+--- a/DepotDownloader/Steam3Session.cs
++++ b/DepotDownloader/Steam3Session.cs
+@@ -13,6 +13,7 @@ using SteamKit2;
+ using SteamKit2.Authentication;
+ using SteamKit2.CDN;
+ using SteamKit2.Internal;
++using SteamKit2.Discovery;
+ 
+ namespace DepotDownloader
+ {
+@@ -64,9 +65,42 @@ namespace DepotDownloader
+ 
+             var clientConfiguration = SteamConfiguration.Create(config =>
+                 config
++                    .WithServerListProvider(new FileStorageServerListProvider("cm-servers.bin"))
++                    .WithDirectoryFetch(false)
+                     .WithHttpClientFactory(HttpClientFactory.CreateHttpClient)
+             );
+ 
++            // LiveWallpaper: the web directory can hang even while Steam itself works.
++            // Start with SteamKit's own fallback endpoints or the last official list.
++            var defaults = new ServerRecord[] {
++                ServerRecord.CreateWebSocketServer(SmartCMServerList.DefaultServerWebsocket),
++                ServerRecord.CreateDnsSocketServer(SmartCMServerList.DefaultServerNetfilter)
++            };
++            ServerRecord[] cached = [];
++            var provider = clientConfiguration.ServerListProvider;
++            try
++            {
++                if (DateTime.UtcNow - provider.LastServerListRefresh < TimeSpan.FromDays(7))
++                    cached = provider.FetchServerListAsync().GetAwaiter().GetResult().ToArray();
++            }
++            catch (Exception) { /* A broken cache must not block a login. */ }
++            clientConfiguration.ServerList.ReplaceList(cached.Take(2).Concat(defaults).Concat(cached.Skip(2)), false);
++            if (cached.Length == 0 || DateTime.UtcNow - provider.LastServerListRefresh > TimeSpan.FromHours(1))
++            {
++                _ = Task.Run(async () =>
++                {
++                    try
++                    {
++                        var fresh = await SteamDirectory.LoadAsync(clientConfiguration).ConfigureAwait(false);
++                        if (fresh.Count > 0)
++                        {
++                            clientConfiguration.ServerList.ReplaceList(fresh.Concat(defaults), false);
++                            await provider.UpdateServerListAsync(fresh).ConfigureAwait(false);
++                        }
++                    }
++                    catch (Exception) { /* Keep the current list. */ }
++                });
++            }
+             this.steamClient = new SteamClient(clientConfiguration);
+ 
+             this.steamUser = this.steamClient.GetHandler<SteamUser>();
+@@ -579,7 +613,7 @@ namespace DepotDownloader
+                     Console.WriteLine("Lost connection to Steam. Reconnecting");
+                 }
+ 
+-                Thread.Sleep(1000 * connectionBackoff);
++                Thread.Sleep(Math.Min(1000, 250 * connectionBackoff));
+ 
+                 // Any connection related flags need to be reset here to match the state after Connect
+                 ResetConnectionFlags();

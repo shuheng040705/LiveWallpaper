@@ -11,6 +11,7 @@ final class LibraryWindowController: NSObject, NSWindowDelegate {
     private let library: WallpaperLibrary
     private let actions: LibraryActions
     private var currentID: String?
+    private var navigation = GalleryNavigation()
 
     /// 窗口是否当前可见(供菜单栏决定是开还是切前台)。
     var isVisible: Bool { window?.isVisible ?? false }
@@ -21,8 +22,12 @@ final class LibraryWindowController: NSObject, NSWindowDelegate {
         super.init()
     }
 
-    func show(currentID: String?) {
+    func show(currentID: String?, settings: Bool = false) {
+        if settings { navigation.tab = .settings }
         self.currentID = currentID
+        if WPEnv.vars["WP_UI_PREVIEW"] != nil, let sample = WPEnv.vars["WP_PREVIEW_CURRENT"] {
+            self.currentID = sample
+        }
 
         // 库窗口打开 → 允许渲染壁纸预览回退图(近全黑首帧的场景卡片);窗口关/最小化时停。
         // 后台壁纸进程平时(无库窗口)不渲库预览,避免与正在播放的桌面壁纸抢 GPU/CPU。
@@ -44,28 +49,42 @@ final class LibraryWindowController: NSObject, NSWindowDelegate {
 
         let hosting = NSHostingController(rootView: makeRoot())
         let w = NSWindow(contentViewController: hosting)
-        // 不设静态标题:让 SwiftUI navigationTitle(当前分区名)驱动工具栏标题(静态 title 会压过它)。
-        w.title = ""
+        w.title = "Live Wallpaper"
         w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
-        // 透明标题栏 + 全尺寸内容:侧边栏毛玻璃延伸到顶部(原生 NavigationSplitView 统一工具栏外观)。
-        // 标题/副标题由 SwiftUI navigationTitle 驱动,显示在详情区工具栏(Finder 式)。
         w.titlebarAppearsTransparent = true
-        w.titleVisibility = .hidden          // 自定义顶部标签栏托管导航,系统标题隐藏
+        w.titleVisibility = .hidden
+        w.acceptsMouseMovedEvents = true  // Track changes between adjacent featured thumbnails.
+        w.titlebarSeparatorStyle = .none
+        w.toolbarStyle = .unified
+        // Unified titlebar aligns the system traffic lights with the sidebar control.
+        w.toolbar = NSToolbar(identifier: "GalleryWindowToolbar")
         w.isReleasedWhenClosed = false
         w.isRestorable = false               // 不做窗口/状态恢复(避免重启残留旧 tab/面板状态)
         // 明确加入系统窗口管理。通常 titled window 默认即 managed，但显式设置可避免应用从
         // .accessory 切到 .regular 后仍沿用非管理窗口语义，保证 Mission Control/台前调度接管。
         w.collectionBehavior.insert(.managed)
-        w.appearance = NSAppearance(named: .darkAqua)   // 仿 WaifuX:整窗深色玻璃
         w.delegate = self
         AppActivationPolicy.windowOpened(w)   // 统一管理 Dock/Cmd-Tab 可见性
+        if WPEnv.vars["WP_UI_PREVIEW"] != nil, let style = WPEnv.vars["WP_PREVIEW_SCHEME"] {
+            w.appearance = NSAppearance(named: style == "light" ? .aqua : .darkAqua)
+        }
         // 首次打开用默认大小并居中;有保存值时由 frameAutosave 立即覆盖恢复。
-        w.setContentSize(NSSize(width: 1000, height: 660))
+        let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1170, height: 780)
+        w.setContentSize(NSSize(width: max(990, min(1170, visible.width - 48)),
+                                height: max(640, min(780, visible.height - 44))))
         w.center()
         window = w
         // 系统自动把窗口 frame(大小+位置)存进 UserDefaults,下次打开恢复。
-        w.setFrameAutosaveName("LibraryWindow")
+        if WPEnv.vars["WP_UI_PREVIEW"] != nil {
+            let width = Double(WPEnv.vars["WP_PREVIEW_WIDTH"] ?? "") ?? 1170
+            let height = Double(WPEnv.vars["WP_PREVIEW_HEIGHT"] ?? "") ?? 780
+            w.setContentSize(NSSize(width: width, height: height))
+            w.center()
+        } else {
+            w.setFrameAutosaveName("LibraryWindow")
+        }
         w.makeKeyAndOrderFront(nil)
+        w.makeFirstResponder(nil)
         NSApp.activate(ignoringOtherApps: true)
         captureIfRequested()
     }
@@ -95,6 +114,7 @@ final class LibraryWindowController: NSObject, NSWindowDelegate {
         if let w = notification.object as? NSWindow { AppActivationPolicy.windowClosed(w) }
         // 下次打开创建全新的受管理窗口，杜绝已关闭窗口以 .accessory 身份“复活”。
         window = nil
+        navigation = GalleryNavigation()
     }
 
     /// 窗口被系统/台前调度重新激活时自愈登记状态。windowOpened 是幂等的，不会重复计数。
@@ -122,6 +142,6 @@ final class LibraryWindowController: NSObject, NSWindowDelegate {
     }
 
     private func makeRoot() -> LibraryView {
-        LibraryView(library: library, currentID: currentID, actions: actions)
+        LibraryView(library: library, currentID: currentID, actions: actions, navigation: navigation)
     }
 }

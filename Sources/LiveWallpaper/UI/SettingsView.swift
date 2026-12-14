@@ -15,6 +15,17 @@ struct SettingsForm: View {
 
     var body: some View {
         Form {
+            Section {
+                HStack(spacing: 24) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("外观")
+                        Text("仅更改应用界面，不影响桌面壁纸。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    AppearancePicker()
+                }
+            }
             nowPlayingSection
             playbackSection
             displaySection
@@ -30,7 +41,11 @@ struct SettingsForm: View {
         .sheet(isPresented: $showSteamLogin) {
             SteamLoginSheet(onDone: { steamAccount = PreferencesStore.shared.steamAccount })
         }
+        .onReceive(NotificationCenter.default.publisher(for: .galleryPlaybackChanged)) { _ in
+            isPausedMirror = actions.isPaused()
+        }
         .onAppear {
+            isPausedMirror = actions.isPaused()
             refreshFilesystemStatus()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -84,24 +99,20 @@ struct SettingsForm: View {
     private var nowPlayingSection: some View {
         Section {
             HStack(spacing: 14) {
-                ZStack {
-                    if let thumb {
-                        Image(nsImage: thumb).resizable().aspectRatio(contentMode: .fill)
-                    } else {
-                        Rectangle().fill(.quaternary)
-                            .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
-                    }
-                }
-                .frame(width: 116, height: 65)
-                .clipShape(RoundedRectangle(cornerRadius: 7))
-                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.separator))
+                GalleryImage(image: thumb)
+                    .frame(width: 76, height: 76)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.separator))
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(currentItem == nil ? "未设置壁纸" : "正在播放")
+                    Text(currentItem == nil ? "未设置壁纸" : (isPausedMirror ? "已暂停" : "正在播放"))
                         .font(.caption.weight(.semibold)).foregroundStyle(currentItem == nil ? .secondary : Color.accentColor)
                     Text(currentItem?.title ?? "从壁纸库选一张吧")
                         .font(.headline).lineLimit(2)
-                    if let t = currentItem?.type { TypeBadge(type: t) }
+                    if let type = currentItem?.type {
+                        Label(type.displayName, systemImage: type.gallerySymbol)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
             }
@@ -389,6 +400,7 @@ struct SettingsForm: View {
 
     // MARK: - 创意工坊下载
 
+    @AppStorage(SteamKitDownload.accountKey) private var kitName = ""
     @State private var windowsSteamAvailable = false
     @State private var steamCMDAvailable = WorkshopDownloader.shared.isSteamCMDAvailable
 
@@ -399,7 +411,21 @@ struct SettingsForm: View {
                     Text(option.rawValue).tag(option)
                 }
             }
-            if downloader.backend == .windowsSteam {
+            if downloader.backend == .steamKit {
+                row("SteamKit · DepotDownloader", downloader.kitStatus.isEmpty
+                    ? "使用拥有 Wallpaper Engine 的账号扫码登录，无需启动 Windows Steam 或 SteamCMD。"
+                    : downloader.kitStatus) {
+                    if downloader.kitSigningIn {
+                        Button("取消连接") { downloader.cancelSteamKitLogin() }
+                    } else {
+                        Button(kitName.isEmpty ? "扫码登录" : "重新扫码") { downloader.connectSteamKit() }
+                            .disabled(!downloader.kitAvailable || downloader.kitBusy)
+                    }
+                }
+                row("Steam 登录名", "用于匹配本机保存的授权。留空时下次下载重新扫码。") {
+                    TextField("请输入账号登录名", text: $kitName).frame(width: 160).disabled(downloader.kitBusy)
+                }
+            } else if downloader.backend == .windowsSteam {
                 row("Wallpaper Engine 工坊", "用相同账号登录 Steam 社区和 CrossOver 的 Windows Steam。下载完成后自动加入当前壁纸库，不会自动切换到 SteamCMD。") {
                     Text(windowsSteamAvailable ? "已检测到客户端" : "请检查客户端和账号")
                         .foregroundStyle(windowsSteamAvailable ? .green : .orange)

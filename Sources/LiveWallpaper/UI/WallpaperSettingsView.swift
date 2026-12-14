@@ -55,9 +55,14 @@ struct WallpaperSettingsPanel: View {
     @State private var previewImage: NSImage?
     /// WE 的 schemecolor 对未绑定画面效果的视频仍作为壁纸配色方案存在；在 macOS 侧用于当前属性面板的
     /// 强调色，场景壁纸若把它绑定到图层/特效则还会继续走 WallpaperPropertyStore 影响画面。
+    @Environment(\.colorScheme) private var colorScheme
     private func resolvedAccent(schemeColorProp: WallpaperProperty?) -> Color {
         if let property = schemeColorProp,
            case .color(let c) = store.value(forID: item.id, property: property, folderURL: item.folderURL) {
+            let brightness = 0.2126 * Double(c.x) + 0.7152 * Double(c.y) + 0.0722 * Double(c.z)
+            if (colorScheme == .dark && brightness < 0.32) || (colorScheme == .light && brightness > 0.74) {
+                return .accentColor
+            }
             return Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z))
         }
         return .accentColor
@@ -122,7 +127,7 @@ struct WallpaperSettingsPanel: View {
         let editableCount = visible.filter { $0.type != .label }.count
 
         VStack(spacing: 0) {
-            header(accent: accent)
+            inspectorHeader
             Divider().opacity(0.4)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -174,6 +179,7 @@ struct WallpaperSettingsPanel: View {
             }
         }
         .frame(maxHeight: .infinity)
+        .background(GalleryStyle.sidebar)
         .background(VisualEffectView(material: .sidebar).ignoresSafeArea())
         .tint(accent)
         .id(item.id)   // 切换壁纸时强制重建,彻底避免状态残留
@@ -193,67 +199,41 @@ struct WallpaperSettingsPanel: View {
 
     private func sectionDivider(title: String) -> some View {
         HStack(spacing: 8) {
-            Text(title).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.tertiary)
-                .textCase(.uppercase)
+            Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
             Rectangle().fill(Color.secondary.opacity(0.25)).frame(height: 1)
         }
         .padding(.top, 6).padding(.bottom, 2)
     }
 
-    private func header(accent: Color) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "slider.horizontal.3").font(.system(size: 15)).foregroundStyle(accent)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("属性").font(.system(size: 14, weight: .bold))
-                Text("配置当前壁纸").font(.system(size: 10.5)).foregroundStyle(.secondary)
-            }
+    private var inspectorHeader: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "slider.horizontal.3").font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text("壁纸设置").font(.system(size: 16, weight: .semibold))
             Spacer()
-            Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill").font(.system(size: 15)).foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain).help("关闭")
+            GalleryIcon("xmark.circle.fill", label: "关闭壁纸设置", action: onClose)
         }
-        .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 14)
+        .padding(.leading, 18).padding(.trailing, 10).frame(height: 65)
     }
 
     private var wallpaperInfo: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Group {
-                if let image = previewImage {
-                    Image(nsImage: image).resizable().scaledToFill()
-                } else {
-                    ZStack {
-                        Color.white.opacity(0.05)
-                        Image(systemName: "photo").foregroundStyle(.tertiary)
-                    }
-                }
-            }
-            .frame(width: 66, height: 66)
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.10)))
-
-            VStack(alignment: .leading, spacing: 5) {
+        HStack(spacing: 12) {
+            GalleryImage(image: previewImage)
+                .frame(width: 78, height: 78)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(GalleryStyle.stroke))
+            VStack(alignment: .leading, spacing: 7) {
                 Text(item.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
-                Label(item.type.displayName, systemImage: typeIcon)
-                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
-                if WallpaperUninstallPolicy.isSteamWorkshopID(item.id) {
-                    Text("创意工坊 · \(item.id)")
-                        .font(.system(size: 9.5).monospacedDigit()).foregroundStyle(.tertiary)
-                } else {
-                    Text("本地壁纸").font(.system(size: 9.5)).foregroundStyle(.tertiary)
+                    .help(item.title)
+                HStack(spacing: 5) {
+                    Image(systemName: item.type.gallerySymbol)
+                    Text(item.type.displayName)
+                    Text("·")
+                    Text(WallpaperUninstallPolicy.isSteamWorkshopID(item.id) ? "创意工坊" : "本地壁纸")
                 }
+                .font(.system(size: 11.5)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
-        }
-    }
-
-    private var typeIcon: String {
-        switch item.type {
-        case .video: return "film"
-        case .scene: return "sparkles.rectangle.stack"
-        case .web: return "globe"
-        case .application: return "app"
-        case .unknown: return "questionmark.square"
         }
     }
 
@@ -276,11 +256,11 @@ struct WallpaperSettingsPanel: View {
     private func quickButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: icon)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 11.5, weight: .medium))
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.055)))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.08)))
+                .background(RoundedRectangle(cornerRadius: 8).fill(GalleryStyle.field))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(GalleryStyle.stroke))
         }
         .buttonStyle(.plain)
     }

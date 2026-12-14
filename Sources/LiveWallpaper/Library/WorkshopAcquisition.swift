@@ -41,9 +41,9 @@ enum WorkshopAcquisition {
             )
             subscribeThenRelease(id: id)
         } else {
-            // 手动选择 SteamCMD 后保持原有的独立下载流程。
+            // 两个独立下载后端无需先完成网页授权。
             downloader.enqueue(id: id, title: title, sizeBytes: sizeBytes, backend: backend)
-            subscribeBestEffort(id: id)
+            if backend == .steamCMD || SteamWebSession.shared.isAuthenticated { subscribeBestEffort(id: id) }
         }
     }
 

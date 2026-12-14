@@ -59,6 +59,8 @@ cp tools/generated/WEEffects.json "$APP/Contents/Resources/WEEffects.json" || { 
 cp -R tools/generated/we_effects "$APP/Contents/Resources/we_effects" || { echo "❌ 拷贝 we_effects/ MSL 失败" >&2; exit 1; }
 echo "==> 已打包 WE 转译特效: $(ls tools/generated/we_effects/*.metal 2>/dev/null | wc -l | tr -d ' ') 个着色器"
 
+bash tools/bundle_steamkit.sh "$APP"
+
 # 代码签名:优先用固定的自签名证书「LiveWallpaper Self-Signed」(签名身份稳定,
 # 屏幕录制等 TCC 权限授权一次后永久记住,不会每次 build 都重新申请)。
 # 没有该证书时回退 adhoc(每次 build 身份变,权限会重新询问)。

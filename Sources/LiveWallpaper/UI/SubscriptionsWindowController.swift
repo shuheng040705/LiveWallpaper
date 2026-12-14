@@ -11,7 +11,6 @@ extension Notification.Name {
 /// 之前该面板是用 SwiftUI `.sheet` 弹出的,sheet 在 macOS 上用户无法拖边改大小
 /// (无论内容用什么弹性 frame)。改成独立的标准 NSWindow 后,styleMask 含 `.resizable`,
 /// 用户可以正常拖拽窗口边缘缩放;尺寸还会被系统自动记忆(frameAutosave)。
-/// 模式完全照 `SettingsWindowController`。
 final class SubscriptionsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
 
@@ -33,7 +32,6 @@ final class SubscriptionsWindowController: NSObject, NSWindowDelegate {
         w.titleVisibility = .hidden
         w.isMovableByWindowBackground = true
         w.isReleasedWhenClosed = false
-        w.appearance = NSAppearance(named: .darkAqua)
         w.delegate = self
         AppActivationPolicy.windowOpened(w)   // 统一管理 Dock/Cmd-Tab 可见性
         // 合理的最小尺寸,避免拖到太小内容塌掉(与 SubscriptionsSheet 内容 frame 的下限一致)。
@@ -64,17 +62,14 @@ final class SubscriptionsWindowController: NSObject, NSWindowDelegate {
     }
 }
 
-/// 订阅窗口的根视图:复用 SubscriptionsSheet,并补上之前 sheet 容器提供的深色玻璃外观
-/// (SubscriptionsSheet 本身不带背景/配色)。窗口标题/关闭交给系统标题栏。
-/// 照 `SettingsWindowRoot`。
+/// 订阅窗口使用主窗口的自适应背景。
 struct SubscriptionsWindowRoot: View {
     var onClose: () -> Void
 
     var body: some View {
         SubscriptionsSheet(onClose: onClose)
             .frame(minWidth: 420, minHeight: 400)
-            .background(WaifuTheme.background.ignoresSafeArea())
-            .preferredColorScheme(.dark)
+            .background(GalleryBackdrop().ignoresSafeArea())
     }
 
 }

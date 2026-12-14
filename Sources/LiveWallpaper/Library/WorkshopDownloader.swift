@@ -1,6 +1,7 @@
 import Foundation
 
 enum WorkshopDownloadBackend: String, CaseIterable {
+    case steamKit = "SteamKit 原生下载"
     case windowsSteam = "Windows Steam"
     case steamCMD = "SteamCMD"
 
@@ -10,7 +11,7 @@ enum WorkshopDownloadBackend: String, CaseIterable {
     }
 }
 
-/// 每个任务固定下载方式。Windows Steam 负责工坊文件，SteamCMD 仅供手动选择。
+/// 每个任务在入队时固定下载方式；登录和暂存目录按后端隔离。
 final class WorkshopDownloader: ObservableObject {
     static let shared = WorkshopDownloader(backend: .preferred())
     @Published private(set) var backend: WorkshopDownloadBackend
@@ -19,6 +20,7 @@ final class WorkshopDownloader: ObservableObject {
     func selectBackend(_ value: WorkshopDownloadBackend) {
         precondition(Thread.isMainThread)
         guard backend != value else { return }
+        kitPool.reset()
         backend = value
         UserDefaults.standard.set(value.rawValue, forKey: WorkshopDownloadBackend.preferenceKey)
         if value == .steamCMD {
@@ -84,6 +86,7 @@ final class WorkshopDownloader: ObservableObject {
         var phaseStartedAt: Date?
         var phase: Phase = .queued
         var backend: WorkshopDownloadBackend = .windowsSteam
+        var kitFraction: Double?
         var needsSubscription = false
         var expectedSteamID64: String?
 
@@ -94,6 +97,7 @@ final class WorkshopDownloader: ObservableObject {
             case waitingForSteamClient
             case steamClientDownloading
             case startingDownloader
+            case connectingSteam, resolvingWorkshop
             case updatingDownloader
             case waitingForDownloader
             case authenticating
@@ -111,6 +115,7 @@ final class WorkshopDownloader: ObservableObject {
         var effectiveTotal: Int64 { state == .done ? totalBytes : (logTotal > 0 ? logTotal : totalBytes) }
         /// Steam 日志没有报告字节进度时使用不确定进度，不从预分配文件或 patch 文件头猜百分比。
         var fraction: Double? {
+            if let kitFraction { return min(kitFraction, 0.99) }
             guard downloadedBytes > 0, effectiveTotal > 0 else { return nil }
             return min(0.99, Double(downloadedBytes) / Double(effectiveTotal))
         }
@@ -130,6 +135,8 @@ final class WorkshopDownloader: ObservableObject {
                 case .waitingForSteamClient: return "等待 Steam"
                 case .steamClientDownloading: return "Steam 下载"
                 case .startingDownloader: return "启动服务"
+                case .connectingSteam: return "连接 Steam"
+                case .resolvingWorkshop: return "获取壁纸清单"
                 case .updatingDownloader: return "更新 SteamCMD"
                 case .waitingForDownloader: return "等待连接通道"
                 case .authenticating: return "Steam 登录"
@@ -282,13 +289,15 @@ final class WorkshopDownloader: ObservableObject {
     var isSteamCMDAvailable: Bool { steamcmdPath != nil }
 
     var isSelectedBackendAvailable: Bool {
+        if backend == .steamKit { return kitAvailable }
         if backend == .steamCMD { return isSteamCMDAvailable }
         return findClient(libraryDirectoryOverride ?? PreferencesStore.shared.libraryRoot,
                           SteamWebSession.shared.steamID64) != nil
     }
 
     var unavailableMessage: String {
-        backend == .windowsSteam
+        if backend == .steamKit { return "缺少 SteamKit 下载组件，请重新安装 LiveWallpaper" }
+        return backend == .windowsSteam
             ? "请在 CrossOver 启动 Windows Steam，登录与 Steam 社区相同的账号。也可在设置中手动选择 SteamCMD。"
             : "请安装 SteamCMD，或在设置中选择 Windows Steam。"
     }
@@ -488,7 +497,7 @@ final class WorkshopDownloader: ObservableObject {
         precondition(Thread.isMainThread)
         guard !isStopping else { return }
         refreshConnectionStatus()
-        if backend == .windowsSteam {
+        if backend != .steamCMD {
             // 手动下载结束或切回 Windows Steam 后释放空闲进程，不打断在途任务。
             for slot in 0..<maximumConcurrentDownloads where !runningSlots.values.contains(slot)
                 && !maintainingSlots.contains(slot) {
@@ -549,6 +558,7 @@ final class WorkshopDownloader: ObservableObject {
     }
 
     func shutdown() {
+        kitPool.reset()
         lock.lock(); stopping = true; authenticating = false
         let active = Array(sessionPool.values)
         let runningProcesses = Array(processes.values)
@@ -686,6 +696,7 @@ final class WorkshopDownloader: ObservableObject {
             }
         }
         removePatchFiles(forID: id)
+        try? fm.removeItem(at: stagingRoot.appendingPathComponent("SteamKit/Items/" + id))
         try? fm.removeItem(at: retainedRoot(id)) // 只有 Items/<id> 可整体删除；不能删除共享槽位目录
     }
 
@@ -1007,6 +1018,11 @@ final class WorkshopDownloader: ObservableObject {
                    poolSnapshot[freeSlots[0]].map(sessionIsUsable) != true {
                     continue
                 }
+                if jobs[i].backend == .steamKit {
+                    // Only one interactive scan at a time. Signed-in jobs use distinct login IDs.
+                    guard !kitSigningIn, kitAccount != nil || kitSlots.isEmpty else { continue }
+                    kitSlots.insert(id)
+                }
                 let slot = freeSlots.removeFirst()
                 let session = pooledSession(slot)
                 lock.lock(); activeRoots[id] = slotContentRoot(slot); lock.unlock()
@@ -1016,10 +1032,11 @@ final class WorkshopDownloader: ObservableObject {
                 lock.lock(); sessions[id] = session; lock.unlock()
                 jobs[i].state = .connecting
                 let job = jobs[i]
-                jobs[i].phase = job.backend == .windowsSteam ? .waitingForSteamClient : .startingDownloader
+                jobs[i].phase = job.backend == .windowsSteam ? .waitingForSteamClient : (job.backend == .steamKit ? .connectingSteam : .startingDownloader)
                 jobs[i].startTime = Date()
                 workerQueue.async {
                     switch job.backend {
+                    case .steamKit: self.downloadWithSteamKit(job)
                     case .windowsSteam: self.downloadWithSteam(job)
                     case .steamCMD: self.download(id: id, session: session)
                     }
@@ -1027,6 +1044,7 @@ final class WorkshopDownloader: ObservableObject {
                     self.lock.lock(); self.sessions.removeValue(forKey: id); self.activeRoots.removeValue(forKey: id); self.lock.unlock()
                     session.group.leave()
                     DispatchQueue.main.async {
+                        self.kitSlots.remove(id)
                         self.runningSlots.removeValue(forKey: id)
                         self.refreshConnectionStatus()
                         self.pump()
@@ -1036,6 +1054,174 @@ final class WorkshopDownloader: ObservableObject {
             }
         }
         ensureLogPolling()   // 有活跃任务就开始抓 content_log 的真实进度
+    }
+
+    private let scanPanel = SteamKitLoginPanel()
+    private let loginJobID = "steamkit-login"
+    @Published private(set) var kitSigningIn = false
+    @Published private(set) var kitStatus = ""
+    @Published private var kitSlots = Set<String>()
+    private var kitPendingName: String?
+    var kitBusy: Bool { kitSigningIn || !kitSlots.isEmpty }
+    var kitAvailable: Bool { executableOverride != nil || SteamKitDownload.executable != nil }
+    private var kitAccount: String? {
+        let value = accountOverride ?? UserDefaults.standard.string(forKey: SteamKitDownload.accountKey)
+        return value.flatMap { SteamKitDownload.validName($0) ? $0 : nil }
+    }
+
+    private let kitPool = SteamKitDownload.WorkerPool()
+
+    /// Explicit resumption after a restart; never subscribe or replace installed content.
+    func resumeSteamKit(id: String) {
+        guard backend == .steamKit, WallpaperUninstallPolicy.isSteamWorkshopID(id),
+              FileManager.default.fileExists(atPath: stagingRoot.appendingPathComponent("SteamKit/Items/" + id).path),
+              !LocalWallpaperProbe.isReady(at: (libraryDirectoryOverride ?? PreferencesStore.shared.libraryRoot).appendingPathComponent(id))
+        else { return }
+        enqueue(id: id, title: "Steam Workshop · " + id, backend: .steamKit)
+    }
+
+    func prewarmSteamKit() {
+        guard backend == .steamKit, !isStopping, !kitBusy, let account = kitAccount,
+              let executable = executableOverride ?? SteamKitDownload.executable else { return }
+        kitPool.prewarm(executable: executable, account: account,
+                        root: stagingRoot.appendingPathComponent("SteamKit/Items"),
+                        profile: stagingDirectoryOverride?.appendingPathComponent("Profile") ?? SteamKitDownload.home)
+    }
+
+    func connectSteamKit() {
+        precondition(Thread.isMainThread)
+        guard !kitBusy, !isStopping, kitAvailable else { return }
+        kitPool.reset()
+        kitSigningIn = true
+        kitStatus = "正在向 Steam 请求登录二维码…"
+        let id = loginJobID
+        let dir = stagingRoot.appendingPathComponent("SteamKit/Login-\(UUID().uuidString)")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var message = ""
+            do { try self.runSteamKit(job: nil, directory: dir, account: nil) }
+            catch { message = self.isCancelled(id) ? "已取消扫码" : error.localizedDescription }
+            self.clearTracking(id)
+            try? FileManager.default.removeItem(at: dir)
+            let result = message
+            DispatchQueue.main.async {
+                self.scanPanel.close()
+                self.kitPendingName = nil
+                self.kitSigningIn = false
+                if result.isEmpty { self.prewarmSteamKit() }
+                if !result.isEmpty {
+                    self.kitStatus = result
+                    Log.write("SteamKit: 扫码登录未完成")
+                }
+                self.pump()
+            }
+        }
+    }
+
+    func cancelSteamKitLogin() {
+        if kitSigningIn {
+            lock.lock(); cancelledSet.insert(loginJobID); lock.unlock()
+        }
+    }
+
+    private func runSteamKit(job: Job?, directory: URL, account: String?) throws {
+        guard let tool = executableOverride ?? SteamKitDownload.executable else {
+            throw SteamKitDownload.Failure("缺少原生下载组件，请重新安装 LiveWallpaper")
+        }
+        let id = job?.id ?? loginJobID
+        let profile = stagingDirectoryOverride?.appendingPathComponent("Profile") ?? SteamKitDownload.home
+        func receive(_ event: SteamKitDownload.Event) {
+            switch event {
+            case .connecting, .authenticating, .reconnecting, .resolving:
+                if job != nil {
+                    let phase: Job.Phase = event == .connecting ? .connectingSteam :
+                        event == .authenticating ? .authenticating : event == .reconnecting ? .reconnecting : .resolvingWorkshop
+                    self.setPhase(id, phase, state: .connecting)
+                }
+            case .qr(let matrix):
+                if job != nil { self.setPhase(id, .authenticating, state: .connecting) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.isCancelled(id) else { return }
+                    self.kitStatus = "请使用 Steam 手机应用扫码"
+                    self.scanPanel.show(matrix) { [weak self] in
+                        guard let self else { return }
+                        self.scanPanel.close()
+                        if job == nil { self.cancelSteamKitLogin() } else { self.requestCancel(id: id) }
+                    }
+                }
+            case .account(let name):
+                DispatchQueue.main.async { self.kitPendingName = name }
+            case .connected:
+                if self.stagingDirectoryOverride == nil { Log.write("SteamKit: Steam 已确认登录") }
+                if job != nil { self.setPhase(id, .resolvingWorkshop, state: .connecting) }
+                DispatchQueue.main.async {
+                    if account == nil {
+                        let entered = self.scanPanel.close()
+                        let name = self.kitPendingName ?? entered
+                        self.kitPendingName = nil
+                        if self.stagingDirectoryOverride == nil {
+                            UserDefaults.standard.set(SteamKitDownload.validName(name) ? name : "", forKey: SteamKitDownload.accountKey)
+                        }
+                        self.kitStatus = SteamKitDownload.validName(name) ? "已登录，可直接下载" : "扫码成功。请填写 Steam 登录名以复用授权"
+                    } else { self.kitStatus = "已连接 Steam" }
+                }
+            case .expired:
+                DispatchQueue.main.async {
+                    if self.stagingDirectoryOverride == nil {
+                        UserDefaults.standard.removeObject(forKey: SteamKitDownload.accountKey)
+                    }
+                    self.kitStatus = "请重新扫码登录"
+                }
+            case .preparing:
+                if job != nil { self.setPhase(id, .transferring, state: .downloading) }
+            case .progress(let fraction):
+                DispatchQueue.main.async {
+                    guard let i = self.jobs.firstIndex(where: { $0.id == id }), Self.isActive(self.jobs[i].state) else { return }
+                    self.jobs[i].state = .downloading
+                    self.jobs[i].phase = .transferring
+                    self.jobs[i].kitFraction = fraction
+                }
+            }
+        }
+        if let account, job != nil {
+            try kitPool.download(executable: tool, account: account, id: id, directory: directory, profile: profile,
+                                 track: { self.setProcess(id, $0) }, cancelled: { self.isCancelled(id) }, emit: receive)
+        } else {
+            try SteamKitDownload.run(executable: tool, id: job?.id, destination: directory,
+                                     account: account, profile: profile, started: { self.setProcess(id, $0) },
+                                     cancelled: { self.isCancelled(id) }, emit: receive)
+        }
+    }
+
+    private func downloadWithSteamKit(_ job: Job) {
+        let start = Date()
+        let id = job.id
+        let dir = stagingRoot.appendingPathComponent("SteamKit/Items/" + id)
+        let account = kitAccount
+        defer {
+            if account == nil {
+                DispatchQueue.main.async { self.scanPanel.close(); self.kitPendingName = nil }
+            }
+        }
+        do {
+            try runSteamKit(job: job, directory: dir, account: account)
+            guard !isCancelled(id) else { throw CancellationError() }
+            setPhase(id, .installing, state: .downloading)
+            // Private manifests and partial chunks are for retries, never wallpaper assets.
+            let metadata = dir.appendingPathComponent(".DepotDownloader")
+            if FileManager.default.fileExists(atPath: metadata.path) { try FileManager.default.removeItem(at: metadata) }
+            guard LocalWallpaperProbe.isReady(at: dir), let bytes = CrossOverSteamClient.directoryContentSize(dir), bytes > 0 else {
+                throw SteamKitDownload.Failure("下载结果缺少完整壁纸文件，未导入")
+            }
+            try installDownloaded(from: dir.path, id: id, verifySize: bytes)
+            try? FileManager.default.removeItem(at: dir)
+            Log.write("SteamKit: 工坊 \(id) 已下载并导入，\(bytes) 字节")
+            finish(id, .done, bytes: bytes, elapsed: Date().timeIntervalSince(start))
+        } catch {
+            if !isCancelled(id) && self.stagingDirectoryOverride == nil {
+                Log.write("SteamKit: 任务未完成，耗时 \(Int(Date().timeIntervalSince(start))) 秒，\((error as? SteamKitDownload.Failure)?.message ?? "本机进程或文件错误")")
+            }
+            finish(id, isCancelled(id) ? .cancelled : .failed(error.localizedDescription))
+        }
     }
 
     private func downloadWithSteam(_ job: Job) {
@@ -1883,6 +2069,7 @@ final class WorkshopDownloader: ObservableObject {
                              backend: WorkshopDownloadBackend, expectedSteamID64: String?) {
         var j = jobs[i]
         j.backend = backend
+        j.kitFraction = nil
         j.expectedSteamID64 = expectedSteamID64
         j.attempt = 1
         j.state = .queued; j.startTime = nil; j.elapsed = 0

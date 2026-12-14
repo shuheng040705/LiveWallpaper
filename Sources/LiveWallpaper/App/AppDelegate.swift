@@ -43,14 +43,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var folderWatcher: FolderWatcher?
     private var pendingPreset: PendingPreset?
     private lazy var downloadsWindow = DownloadsWindowController()
-    private lazy var settingsWindow = SettingsWindowController(
-        actions: makeActions(),
-        currentItem: { [weak self] in
-            guard let self, let id = self.desktop.current?.id else { return nil }
-            return self.library.item(id: id)
-        }
-    )
-    // 强引用持有,避免可缩放的订阅窗口被释放(同 settingsWindow)。
     private lazy var subscriptionsWindow = SubscriptionsWindowController()
     private var cancellables = Set<AnyCancellable>()
     private var cancelAlertShowing = Set<String>()   // 正在弹取消询问的 job id(去重)
@@ -69,6 +61,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if WPEnv.vars["WP_UI_PREVIEW"] != nil {
             library.scan { [weak self] in self?.openLibrary() }
             return
+        }
+        if CommandLine.arguments.contains("--connect-steamkit"), WorkshopDownloader.shared.backend == .steamKit {
+            WorkshopDownloader.shared.connectSteamKit()
+        } else if let index = CommandLine.arguments.firstIndex(of: "--resume-steamkit"),
+                  index + 1 < CommandLine.arguments.count {
+            WorkshopDownloader.shared.resumeSteamKit(id: CommandLine.arguments[index + 1])
         }
         WorkshopDownloader.shared.prewarm()   // 启动立即连接，与桌面/壁纸库加载并行，不等首次下载
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
@@ -102,8 +100,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(openDownloads), name: .showDownloads, object: nil)
         NotificationCenter.default.addObserver(
-            self, selector: #selector(openSettings), name: .showSettings, object: nil)
-        NotificationCenter.default.addObserver(
             self, selector: #selector(openSubscriptions), name: .showSubscriptions, object: nil)
         NotificationCenter.default.addObserver(
             self, selector: #selector(onUnsubscribeWallpaper(_:)), name: .unsubscribeWallpaper, object: nil)
@@ -120,8 +116,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openDownloads() { downloadsWindow.show() }
 
-    /// 打开「设置」窗口(独立可拖拽改大小的 NSWindow,取代原 SwiftUI sheet)。
-    @objc private func openSettings() { settingsWindow.show() }
+    @objc private func openSettings() {
+        libraryWindow.show(currentID: desktop.current?.id, settings: true)
+    }
 
     /// 打开「我的 Steam 订阅」窗口(独立可拖拽改大小的 NSWindow,取代原 SwiftUI sheet)。
     @objc private func openSubscriptions() { subscriptionsWindow.show() }
@@ -579,6 +576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateStatusItemAppearance() {
+        NotificationCenter.default.post(name: .galleryPlaybackChanged, object: nil)
         guard statusItem != nil else { return }
         let hasCurrent = desktop.current != nil
         let symbol = desktop.isPaused && hasCurrent
@@ -630,6 +628,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let appItem = NSMenuItem(); main.addItem(appItem)
         let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",").target = self
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "隐藏 Live Wallpaper", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 Live Wallpaper", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -755,6 +755,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openLibrary() {
+        if WPEnv.vars["WP_UI_PREVIEW"] == nil { WorkshopDownloader.shared.prewarmSteamKit() }
         libraryWindow.show(currentID: desktop.current?.id)
     }
 

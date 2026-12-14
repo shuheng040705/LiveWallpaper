@@ -5,7 +5,7 @@ struct DownloadsView: View {
     var embedded = false
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var downloader = WorkshopDownloader.shared
-    private let accent = Color(red: 0.35, green: 0.82, blue: 0.91)
+    private let accent = Color.accentColor
 
     @State private var showLogin = false
 
@@ -17,7 +17,10 @@ struct DownloadsView: View {
                 metric("等待 / 准备", value: "\(downloader.queuedCount + downloader.preparingCount)")
                 metric("同时下载", value: "最多 \(downloader.maximumConcurrentDownloads) 项")
             }.padding(.horizontal, 18).padding(.bottom, 12)
-            if downloader.backend == .windowsSteam {
+            if downloader.backend == .steamKit {
+                Text("SteamKit 直连下载 · 首次下载请用 Steam 手机应用扫码，取消后可重试并校验已有文件。")
+                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.bottom, 12)
+            } else if downloader.backend == .windowsSteam {
                 Text("Windows Steam 负责下载。取消只会停止等待和导入，下载队列可在 Steam 中管理。")
                     .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.bottom, 12)
             } else {
@@ -45,8 +48,7 @@ struct DownloadsView: View {
             }
         }
         .frame(minWidth: 480, minHeight: 440)
-        .background(Color(red: 0.055, green: 0.065, blue: 0.085).ignoresSafeArea())
-        .preferredColorScheme(.dark)
+        .background(GalleryBackdrop().ignoresSafeArea())
         .sheet(isPresented: $showLogin) {
             SteamLoginSheet(onDone: { downloader.loginExpired = false })
         }
@@ -88,11 +90,11 @@ struct DownloadsView: View {
                 }
                 .buttonStyle(.plain).foregroundStyle(.secondary)
                 .padding(.horizontal, 10).padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 7).fill(.white.opacity(0.07)))
+                .background(RoundedRectangle(cornerRadius: 7).fill(.primary.opacity(0.07)))
             }
             if embedded {
                 Button { dismiss() } label: { Image(systemName: "xmark").font(.system(size: 11)).frame(width: 26, height: 26)
-                        .background(.white.opacity(0.06), in: Circle()) }
+                        .background(.primary.opacity(0.06), in: Circle()) }
                     .buttonStyle(.plain).help("关闭下载中心").accessibilityLabel("关闭下载中心")
             }
         }
@@ -123,7 +125,7 @@ struct DownloadsView: View {
             Text(title).font(.system(size: 10)).foregroundStyle(.secondary)
             Text(value).font(.system(size: 17, weight: .semibold, design: .rounded)).monospacedDigit()
         }.frame(maxWidth: .infinity, alignment: .leading).padding(13)
-            .background(.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 11))
+            .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 11))
     }
 
     private func isFinished(_ s: WorkshopDownloader.Job.State) -> Bool {

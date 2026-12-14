@@ -3,6 +3,7 @@ import SwiftUI
 struct WorkshopView: View {
     @ObservedObject var library: WallpaperLibrary
     let actions: LibraryActions
+    let openSettings: () -> Void
     @ObservedObject private var browser = SteamWorkshopBrowser.shared
     @ObservedObject private var bridge = SteamWorkshopSubscriptionBridge.shared
     @ObservedObject private var subscriptions = WorkshopSubscriptions.shared
@@ -17,7 +18,7 @@ struct WorkshopView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            toolbar
+            toolbar.padding(.horizontal, 22).padding(.bottom, 12)
             if invalidAddress {
                 message("请输入 Steam 官方网址、工坊编号或搜索词") {
                     Button("关闭") { invalidAddress = false }
@@ -33,11 +34,18 @@ struct WorkshopView: View {
                     }
                 }
             }
-            Divider()
             SteamWorkshopWebView(browser: browser)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay {
+                    if browser.url == nil && browser.isLoading {
+                        GalleryBackdrop().overlay { ProgressView().controlSize(.small) }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(GalleryStyle.stroke).allowsHitTesting(false))
+                .padding(.horizontal, 14).padding(.bottom, 14)
         }
-        .background(WaifuTheme.background)
         .onAppear { subscriptions.refresh() }
         .task(id: browser.isLoading ? nil : SteamWorkshopSubscriptionBridge.itemID(in: browser.url)) {
             serverDetail = nil
@@ -73,7 +81,7 @@ struct WorkshopView: View {
                     .onSubmit { submitAddress() }
             }
             .padding(.horizontal, 10).frame(height: 30)
-            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+            .background(.primary.opacity(0.07), in: Capsule())
             .onChange(of: editingAddress) { focused in if !focused { address = "" } }
 
             if let url = browser.url, let page = WorkshopWebAddress.currentPage(at: url) {
@@ -109,9 +117,11 @@ struct WorkshopView: View {
                 Link(destination: url) { Image(systemName: "safari").frame(width: 22, height: 24) }
                     .accessibilityLabel("在浏览器中打开").help("在浏览器中打开当前 Steam 页面")
             }
+            toolButton("设置", icon: "gearshape", action: openSettings)
         }
         .buttonStyle(.borderless).lineLimit(1)
-        .padding(.horizontal, 16).padding(.vertical, 8)
+        .padding(.horizontal, 16).padding(.vertical, 7)
+        .galleryGlass(Capsule())
     }
 
     private var detailItem: WorkshopWallpaper? {

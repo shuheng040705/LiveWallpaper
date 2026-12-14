@@ -298,16 +298,9 @@ struct SubscriptionsSheet: View {
 
     @ViewBuilder
     private func thumbView(_ row: SubscriptionsModel.Row) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.12))
-            if let t = row.thumb {
-                Image(nsImage: t).resizable().scaledToFill()
-            } else {
-                Image(systemName: "photo").foregroundStyle(.secondary.opacity(0.5))
-            }
-        }
-        .frame(width: 56, height: 32)
-        .clipShape(RoundedRectangle(cornerRadius: 4))
+        GalleryImage(image: row.thumb)
+            .frame(width: 50, height: 50)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private func chooseSteamFolder() {
