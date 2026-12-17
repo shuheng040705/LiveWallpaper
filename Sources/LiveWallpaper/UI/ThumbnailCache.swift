@@ -64,17 +64,36 @@ final class ThumbnailCache {
     }()
 
     /// 远程缩略图磁盘缓存目录(重启后不重下,首页秒显)。
-    private var remoteDiskDir: URL {
+    private static var remoteDiskDir: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("com.a55555.livewallpaper/RemoteThumbs", isDirectory: true)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         return base
     }
-    private func remoteDiskFile(for url: URL) -> URL {
+    private static func remoteDiskFile(for url: URL, in directory: URL) -> URL {
         // 文件名 = URL 的稳定哈希(避免非法字符 / 过长)。
         var h: UInt64 = 1469598103934665603
         for b in url.absoluteString.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
-        return remoteDiskDir.appendingPathComponent(String(h, radix: 16) + ".img")
+        return directory.appendingPathComponent(String(h, radix: 16) + ".img")
+    }
+
+    /// Read only the headers of cached covers. Never fetch an extra image just to rank it.
+    func largeCachedPreviews(_ urls: [URL]) async -> Set<URL> {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let directory = Self.remoteDiskDir
+                let options = [kCGImageSourceShouldCache: false] as CFDictionary
+                let large = urls.filter { url in
+                    let file = Self.remoteDiskFile(for: url, in: directory)
+                    guard let source = CGImageSourceCreateWithURL(file as CFURL, options),
+                          let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                          let width = info[kCGImagePropertyPixelWidth] as? Int,
+                          let height = info[kCGImagePropertyPixelHeight] as? Int else { return false }
+                    return min(width, height) >= 640
+                }
+                continuation.resume(returning: Set(large))
+            }
+        }
     }
 
     /// 远程缩略图磁盘缓存上限。工坊货架每日轮换 → 缓存目录只写不清会无限增长(审计发现)。
@@ -88,7 +107,7 @@ final class ThumbnailCache {
         didPruneRemoteDisk = true
         remoteLock.unlock()
         DispatchQueue.global(qos: .utility).async {
-            let dir = self.remoteDiskDir
+            let dir = Self.remoteDiskDir
             let fm = FileManager.default
             let keys: [URLResourceKey] = [.contentAccessDateKey, .fileSizeKey]
             guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys) else { return }
@@ -137,7 +156,7 @@ final class ThumbnailCache {
 
         // 磁盘缓存:重启后内存缓存空,从磁盘下采样读回(快),不再每次重新下载。
         DispatchQueue.global(qos: .utility).async {
-            let diskFile = self.remoteDiskFile(for: url)
+            let diskFile = Self.remoteDiskFile(for: url, in: Self.remoteDiskDir)
             if let image = Self.downsample(url: diskFile, maxPixel: maxPixel) {
                 self.cache.setObject(image, forKey: url as NSURL, cost: Self.imageCost(image))
                 self.finishRemote(url, image: image)

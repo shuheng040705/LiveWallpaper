@@ -129,13 +129,14 @@ struct HomePager<Feature: View, Controls: View, Shelves: View>: View {
             let edge = GalleryMetrics.featureInset(width: size.width)
             ZStack {
                 feature(!browsing)
-                    .overlay(alignment: .bottomLeading) {
-                        controls().padding(.leading, edge)
-                            .frame(height: 80).padding(.bottom, 22)
-                    }
                     .overlay(alignment: .bottomTrailing) {
-                        pageButton(up: false)
-                            .padding(.trailing, edge).frame(height: 80).padding(.bottom, 22)
+                        controls()
+                            .padding(.trailing, edge)
+                            .frame(height: 80)
+                            .padding(.bottom, GalleryMetrics.dockBottom(height: size.height))
+                    }
+                    .overlay(alignment: .bottom) {
+                        pageButton(up: false).padding(.bottom, 12)
                     }
                     .frame(width: size.width, height: size.height)
                     .offset(y: browsing && !reduceMotion ? -size.height * 0.16 : 0)
@@ -169,13 +170,20 @@ struct HomePager<Feature: View, Controls: View, Shelves: View>: View {
     private func pageButton(up: Bool) -> some View {
         Button { showShelves(!up) } label: {
             HStack(spacing: 8) {
-                Text(up ? "返回精选" : "向下浏览").font(.system(size: 13, weight: .medium))
+                if up { Text("返回精选").font(.system(size: 13, weight: .medium)) }
                 Image(systemName: up ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: up ? 12 : 15, weight: .semibold))
             }
-            .frame(height: 40).padding(.horizontal, 17).contentShape(Capsule())
+            .frame(width: up ? 108 : 54, height: up ? 38 : 30)
+            .contentShape(Capsule())
         }
-        .buttonStyle(.plain).galleryGlass(Capsule())
+        .buttonStyle(.plain)
+        .background {
+            if up { Color.clear.galleryGlass(Capsule()) }
+        }
+        .foregroundStyle(up ? Color.primary : Color.white.opacity(0.9))
+        .accessibilityLabel(up ? "返回精选" : "向下浏览")
+        .help(up ? "返回精选" : "向下浏览")
     }
 
     private func showShelves(_ visible: Bool) {

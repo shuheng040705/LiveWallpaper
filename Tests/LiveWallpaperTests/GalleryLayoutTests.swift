@@ -58,12 +58,23 @@ final class GalleryLayoutTests: XCTestCase {
     }
 
     func testFeaturedStripClearsPlayerAndPageButton() {
-        for width: CGFloat in [658, 990, 1079, 1080, 1170, 1512, 2048] {
+        for width: CGFloat in [657, 990, 1079, 1080, 1170, 1512, 2048] {
             let strip = GalleryMetrics.stripWidth(width: width)
-            let side = (width - strip) / 2 - GalleryMetrics.featureInset(width: width)
-            XCTAssertGreaterThanOrEqual(side, width < 1080 ? 144 : 280)
-            XCTAssertGreaterThanOrEqual(strip, 210)
+            let player: CGFloat = width < 1080 ? 144 : 280
+            let gap = width - strip - 2 * GalleryMetrics.featureInset(width: width) - player
+            XCTAssertGreaterThanOrEqual(gap, 27.99)
+            XCTAssertGreaterThanOrEqual(strip, 400)
         }
+        XCTAssertEqual(GalleryMetrics.stripWidth(width: 0), 0)
+        XCTAssertGreaterThan(GalleryMetrics.dockBottom(height: 640), 42)
+    }
+
+    func testFeatureCaptionSeparatesTranslationsAndPreservesNames() {
+        let caption = FeatureCaption(" 月色 / Moonlight | 4K ")
+        XCTAssertEqual(caption.title, "月色")
+        XCTAssertEqual(caption.subtitle, "Moonlight | 4K")
+        XCTAssertNil(FeatureCaption("AC/DC").subtitle)
+        XCTAssertEqual(FeatureCaption("Ocean\n海洋").subtitle, "海洋")
     }
 
     func testTrackpadTurnsOnceAndAbsorbsMomentum() {

@@ -13,10 +13,14 @@ enum GalleryMetrics {
         min(68, max(22, width * 0.042))
     }
 
+    static func dockBottom(height: CGFloat) -> CGFloat {
+        min(76, max(49, height * 0.075))
+    }
+
     static func stripWidth(width: CGFloat) -> CGFloat {
-        // Leave room for the player on the left and the page button on the right.
-        let reserved: CGFloat = width < 1080 ? 144 : 280
-        return min(526, max(210, width - 2 * (featureInset(width: width) + reserved + 16)))
+        let playerWidth: CGFloat = width < 1080 ? 144 : 280
+        let available = width - 2 * featureInset(width: width) - playerWidth - 28
+        return max(0, min(available, 620, max(440, width * 0.48)))
     }
 
     static func shelfColumns(width: CGFloat) -> Int {
@@ -91,11 +95,11 @@ struct GalleryBackdrop: View {
     var body: some View {
         let dark = scheme == .dark
         ZStack {
-            Color(white: dark ? 0.085 : 0.972)
-            LinearGradient(colors: [.indigo.opacity(dark ? 0.23 : 0.12), .clear, .teal.opacity(dark ? 0.10 : 0.065)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
-            RadialGradient(colors: [.purple.opacity(dark ? 0.10 : 0.075), .clear],
-                           center: .topTrailing, startRadius: 0, endRadius: 680)
+            Color(white: dark ? 0.073 : 0.968)
+            RadialGradient(colors: [Color.indigo.opacity(dark ? 0.25 : 0.13), .clear],
+                           center: .init(x: 0.83, y: -0.14), startRadius: 0, endRadius: 700)
+            RadialGradient(colors: [Color.teal.opacity(dark ? 0.12 : 0.08), .clear],
+                           center: .init(x: 0.02, y: 1.1), startRadius: 0, endRadius: 600)
         }
         .allowsHitTesting(false)
     }
@@ -123,8 +127,13 @@ struct GalleryTabs: View {
                     .padding(.horizontal, 19).frame(height: 36)
                     .background {
                         if active {
-                            Capsule().fill(scheme == .dark ? .white.opacity(0.23) : .black.opacity(0.1))
-                                .overlay(Capsule().strokeBorder(.white.opacity(0.2), lineWidth: 0.75))
+                            Capsule()
+                                .fill(LinearGradient(colors: [
+                                    Color.white.opacity(scheme == .dark ? 0.24 : 0.95),
+                                    Color.white.opacity(scheme == .dark ? 0.10 : 0.55)
+                                ], startPoint: .topLeading, endPoint: .bottomTrailing))
+                                .overlay(Capsule().strokeBorder(.white.opacity(scheme == .dark ? 0.25 : 0.72), lineWidth: 0.75))
+                                .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
                                 .matchedGeometryEffect(id: "selection", in: namespace)
                         } else if hovered == tab {
                             Capsule().fill(.primary.opacity(0.055))
@@ -158,7 +167,8 @@ struct GalleryPlayer: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     if !compact {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(paused ? "已暂停" : "当前桌面").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                            Label(paused ? "已暂停" : "当前桌面", systemImage: paused ? "pause.fill" : "waveform")
+                                .font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
                             Text(item.title).font(.system(size: 12, weight: .medium)).lineLimit(1)
                         }
                         Spacer(minLength: 0)

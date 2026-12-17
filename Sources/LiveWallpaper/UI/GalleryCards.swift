@@ -7,6 +7,7 @@ private struct ShelfPosition: PreferenceKey {
 
 struct GalleryShelf<Item: Identifiable, Tile: View>: View {
     let title: String
+    let symbol: String
     let width: CGFloat
     let items: [Item]
     let more: () -> Void
@@ -25,6 +26,10 @@ struct GalleryShelf<Item: Identifiable, Tile: View>: View {
                 HStack(spacing: 0) {
                     Button(action: more) {
                         HStack(spacing: 6) {
+                            Image(systemName: symbol)
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.trailing, 4)
                             Text(title).font(GalleryStyle.sectionTitle)
                             Image(systemName: "chevron.right").font(.system(size: 12, weight: .bold))
                                 .foregroundStyle(.secondary)
@@ -51,6 +56,7 @@ struct GalleryShelf<Item: Identifiable, Tile: View>: View {
                             tile(item).frame(width: cardWidth).id(item.id)
                         }
                     }
+                    .padding(.top, 4)
                     .background(GeometryReader { metrics in
                         Color.clear.preference(key: ShelfPosition.self, value: -metrics.frame(in: .named(coordinateSpace)).minX)
                     })
@@ -60,7 +66,7 @@ struct GalleryShelf<Item: Identifiable, Tile: View>: View {
                     let index = min(last, max(0, Int((x / step).rounded())))
                     if firstVisible != index { firstVisible = index }
                 }
-                .frame(width: width, height: ceil(cardWidth) + 58, alignment: .top)
+                .frame(width: width, height: ceil(cardWidth) + 64, alignment: .top)
             }
         }
     }
@@ -78,27 +84,40 @@ private struct GalleryTile: View {
     @State private var hovering = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 17, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 19, style: .continuous)
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 10) {
                 Color.clear.aspectRatio(1, contentMode: .fit)
                     .overlay { GalleryImage(image: image) }
                     .overlay {
                         if hovering || busy {
-                            Color.black.opacity(0.18)
-                            if busy { ProgressView().controlSize(.small).colorScheme(.dark) }
-                            else {
-                                Image(systemName: feedback).font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(.white).frame(width: 44, height: 44)
-                                    .background(.black.opacity(0.22), in: Circle()).galleryGlass(Circle()).environment(\.colorScheme, .dark)
+                            LinearGradient(colors: [.black.opacity(0.04), .black.opacity(0.24)],
+                                           startPoint: .top, endPoint: .bottom)
+                            if busy {
+                                ProgressView().controlSize(.small).colorScheme(.dark)
+                            } else {
+                                Image(systemName: feedback)
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 48, height: 48)
+                                    .background(.black.opacity(0.24), in: Circle())
+                                    .galleryGlass(Circle())
+                                    .environment(\.colorScheme, .dark)
+                                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.85)))
                             }
                         }
                     }
                     .clipShape(shape)
-                    .shadow(color: .black.opacity(0.10), radius: 4, y: 2)
-                    .overlay(shape.strokeBorder(highlight ? Color.accentColor : GalleryStyle.stroke, lineWidth: highlight ? 2.5 : 0.75))
+                    .overlay(shape.strokeBorder(.white.opacity(0.16), lineWidth: 0.8))
+                    .overlay {
+                        if highlight {
+                            shape.strokeBorder(Color.accentColor, lineWidth: 2.5)
+                        }
+                    }
+                    .shadow(color: .black.opacity(hovering ? 0.18 : 0.09), radius: hovering ? 9 : 4, y: 3)
+                    .offset(y: hovering && !reduceMotion ? -3 : 0)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: hovering)
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                     HStack(spacing: 5) {
                         Image(systemName: symbol).font(.system(size: 10.5, weight: .medium))
@@ -106,7 +125,7 @@ private struct GalleryTile: View {
                     }
                     .foregroundStyle(highlight || symbol == "display" ? Color.accentColor : .secondary)
                 }.frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 1).padding(.trailing, 27)
+                    .padding(.leading, 2).padding(.trailing, 29)
             }
             .contentShape(Rectangle())
         }
@@ -135,7 +154,7 @@ struct GalleryLocalCard: View {
                     Image(systemName: favorite ? "heart.fill" : "heart")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(favorite ? Color.pink : Color.secondary.opacity(hover ? 1 : 0.65))
-                        .frame(width: 25, height: 29).contentShape(Rectangle())
+                        .frame(width: 28, height: 28).background(GalleryStyle.field, in: Circle()).contentShape(Circle())
                 }.buttonStyle(.plain).help(favorite ? "取消收藏" : "收藏")
                     .accessibilityLabel(favorite ? "取消收藏" : "收藏")
             }
@@ -182,7 +201,7 @@ struct GalleryRemoteCard: View {
         .overlay(alignment: .bottomTrailing) {
             Button(action: showDetail) {
                 Image(systemName: "arrow.up.right").font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary).frame(width: 25, height: 29).contentShape(Rectangle())
+                    .foregroundStyle(.secondary).frame(width: 28, height: 28).background(GalleryStyle.field, in: Circle()).contentShape(Circle())
             }.buttonStyle(.plain).help("查看工坊详情").accessibilityLabel("查看工坊详情")
         }
         .contextMenu {

@@ -129,6 +129,7 @@ struct LibraryView: View {
     @FocusState private var searchFocused: Bool
     @State private var paused = false
     @State private var returnToFeature = false
+    @State private var featured: [WorkshopFeed.Item] = []
     private var layoutAnimation: Animation? { reduceMotion ? nil : .easeOut(duration: 0.2) }
 
     private var inspector: WallpaperItem? { settingsItemID.flatMap { library.item(id: $0) } }
@@ -260,34 +261,18 @@ struct LibraryView: View {
 
     private func collectionBar(count: Int, compact: Bool) -> some View {
         HStack(spacing: compact ? 7 : 12) {
-            Menu {
-                Button("全部壁纸") { typeFilter = nil }
-                ForEach([WallpaperType.scene, .video, .web], id: \.self) { type in
-                    Button { typeFilter = type } label: {
-                        Label(type.displayName, systemImage: type.gallerySymbol)
-                    }
-                }
-            } label: {
-                Text(typeFilter?.displayName ?? "全部壁纸").font(.system(size: compact ? 19 : 23, weight: .bold))
+            HStack(spacing: 8) {
+                Text("壁纸库")
+                    .font(.system(size: compact ? 24 : 30, weight: .bold))
+                    .accessibilityAddTraits(.isHeader)
+                Text("\(count)")
+                    .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(GalleryStyle.stroke, in: Capsule())
+                    .accessibilityLabel("\(count) 张壁纸")
             }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .help("按类型浏览")
-            Text("\(count)").font(.system(size: 13, weight: .medium).monospacedDigit())
-                .foregroundStyle(.secondary).accessibilityLabel("\(count) 张壁纸")
             Spacer(minLength: 0)
-            if !compact, let currentID, let active = library.item(id: currentID), ratingOK(active) {
-                HStack(spacing: 2) {
-                    GalleryIcon("display", label: "当前桌面 · " + active.title) {
-                        go(.library)
-                        settingsItemID = currentID
-                    }
-                    GalleryIcon(paused ? "play.fill" : "pause.fill", label: paused ? "继续播放" : "暂停播放") {
-                        actions.onTogglePause()
-                        paused = actions.isPaused()
-                    }
-                }
-                .padding(.horizontal, 6).frame(height: 35).galleryGlass(Capsule())
-            }
             Button { favOnly.toggle() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: favOnly ? "heart.fill" : "heart")
@@ -319,6 +304,31 @@ struct LibraryView: View {
             .overlay(Capsule().strokeBorder(searchFocused ? Color.accentColor : .clear, lineWidth: 2))
         }
         .padding(.horizontal, GalleryStyle.inset).padding(.bottom, 16)
+    }
+
+    private var typePicker: some View {
+        HStack(spacing: 8) {
+            ForEach([nil, WallpaperType.scene, .video, .web], id: \.self) { type in
+                let active = typeFilter == type
+                Button { typeFilter = type } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: type?.gallerySymbol ?? "square.grid.2x2")
+                            .font(.system(size: 12, weight: .medium))
+                        Text(type?.displayName ?? "全部")
+                            .font(.system(size: 13, weight: active ? .semibold : .medium))
+                    }
+                    .padding(.horizontal, 15).frame(height: 32)
+                    .foregroundStyle(active ? Color(nsColor: .windowBackgroundColor) : .secondary)
+                    .background(active ? Color.primary : .clear, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+            Spacer()
+        }
+        .padding(.horizontal, GalleryStyle.inset)
+        .padding(.bottom, 13)
     }
 
     private var libraryTools: some View {
@@ -374,10 +384,11 @@ struct LibraryView: View {
     // MARK: - Home
 
     private var homeView: some View {
-        GeometryReader { proxy in
+        let candidates = workshopFeed.heroItems(18)
+        return GeometryReader { proxy in
             let width = max(1, proxy.size.width - 2 * GalleryStyle.inset)
             let libraryIDs = Set(library.items.map(\.id))
-            let picks = workshopFeed.heroItems(6)
+            let picks = featured.isEmpty ? Array(candidates.prefix(6)) : featured
             let recent = Array(ratingFilteredItems.sorted { $0.modifiedDate > $1.modifiedDate }.prefix(14))
             if !picks.isEmpty {
                 HomePager(returnToFeature: returnToFeature) { visible in
@@ -411,6 +422,14 @@ struct LibraryView: View {
                 .padding(.top, GalleryStyle.header)
             }
         }
+        .task(id: candidates) {
+            let large = await ThumbnailCache.shared.largeCachedPreviews(candidates.map(\.previewURL))
+            guard !Task.isCancelled else { return }
+            // Prefer crisp artwork for the opening slides. Keep the week's top picks accessible.
+            let lead = candidates.filter { large.contains($0.previewURL) }.prefix(3)
+            let rest = candidates.filter { !lead.contains($0) }
+            featured = Array((Array(lead) + rest).prefix(6))
+        }
         .onAppear {
             workshopFeed.loadHome(limit: 18)
             refreshDownloadBackendAvailability()
@@ -420,7 +439,7 @@ struct LibraryView: View {
     private func homeShelves(width: CGFloat, recent: [WallpaperItem], libraryIDs: Set<String>) -> some View {
         VStack(alignment: .leading, spacing: 27) {
             if !recent.isEmpty {
-                GalleryShelf(title: "最近添加", width: width, items: recent,
+                GalleryShelf(title: "最近添加", symbol: "clock", width: width, items: recent,
                              more: { go(.library) }) { item in
                     localCard(item)
                 }
@@ -428,7 +447,7 @@ struct LibraryView: View {
             ForEach(WorkshopFeed.Sort.allCases, id: \.self) { sort in
                 let section = workshopFeed.section(sort)
                 if !section.items.isEmpty {
-                    GalleryShelf(title: sort.shelfTitle, width: width, items: section.items,
+                    GalleryShelf(title: sort.shelfTitle, symbol: sort.shelfIcon, width: width, items: section.items,
                                  more: { openWorkshop(WorkshopWebAddress.browseURL(for: sort)) }) { item in
                         GalleryRemoteCard(item: item, installed: libraryIDs.contains(item.id),
                                           current: item.id == currentID, available: downloadBackendAvailable,
@@ -499,6 +518,7 @@ struct LibraryView: View {
             let columns = Array(repeating: GridItem(.flexible(), spacing: GalleryMetrics.spacing), count: count)
             VStack(spacing: 0) {
                 collectionBar(count: result.count, compact: width < 780)
+                typePicker
                 if result.isEmpty {
                     Spacer()
                     collectionEmpty
@@ -506,9 +526,21 @@ struct LibraryView: View {
                 } else {
                     ScrollViewReader { reader in
                         ScrollView {
-                            LazyVGrid(columns: columns, spacing: 26) {
-                                ForEach(result) { item in localCard(item).id(item.id) }
+                            VStack(spacing: 21) {
+                                if settingsItemID == nil, !favOnly, search.isEmpty, typeFilter == nil,
+                                   let currentID, let active = library.item(id: currentID), ratingOK(active) {
+                                    GalleryDesktop(item: active, paused: paused, open: {
+                                        withAnimation(layoutAnimation) { settingsItemID = currentID }
+                                    }, toggle: {
+                                        actions.onTogglePause()
+                                        paused = actions.isPaused()
+                                    }, next: actions.onNext)
+                                }
+                                LazyVGrid(columns: columns, spacing: 25) {
+                                    ForEach(result) { item in localCard(item).id(item.id) }
+                                }
                             }
+                            .id("collection-top")
                             .padding(.horizontal, GalleryStyle.inset).padding(.top, 5).padding(.bottom, 32)
                         }
                         .task(id: settingsItemID) {
@@ -518,7 +550,7 @@ struct LibraryView: View {
                             if !Task.isCancelled { reader.scrollTo(id, anchor: .center) }
                         }
                         .onChange(of: result.first?.id) { first in
-                            if let first, settingsItemID == nil { reader.scrollTo(first, anchor: .top) }
+                            if first != nil, settingsItemID == nil { reader.scrollTo("collection-top", anchor: .top) }
                         }
                     }
                 }
