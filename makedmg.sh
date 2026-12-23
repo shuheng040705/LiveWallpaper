@@ -9,13 +9,21 @@ cd "$(dirname "$0")"
 
 APP="LiveWallpaper.app"
 VOL="Live Wallpaper"
-DMG="LiveWallpaper.dmg"
-STAGE="dmg_stage"
-
 [ -d "$APP" ] || { echo "找不到 $APP,先运行 ./build.sh release"; exit 1; }
+codesign --verify --deep --strict "$APP"
+VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
+[[ "$VERSION" =~ ^[0-9]+([.][0-9]+)*$ ]] || { echo "版本号不合法"; exit 1; }
+BASE="LiveWallpaper-$VERSION-macOS-$(uname -m)"
+DMG="$BASE.dmg"
+if [ -e "$DMG" ]; then
+  DMG="$BASE-$(date +%Y%m%d-%H%M%S).dmg"
+fi
+mkdir -p .build
+WORK=$(mktemp -d .build/dmg.XXXXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+STAGE="$WORK/stage"
 
 echo "==> 准备 DMG 内容"
-rm -rf "$STAGE" "$DMG"
 mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"   # 软链,支持拖拽安装
@@ -69,10 +77,14 @@ TXTEOF
 echo "==> 生成 DMG"
 hdiutil create -volname "$VOL" \
     -srcfolder "$STAGE" \
-    -ov -format UDZO \
-    "$DMG"
+    -format UDZO \
+    "$WORK/image.dmg"
 
-rm -rf "$STAGE"
+hdiutil verify "$WORK/image.dmg"
+# 先保留独立的版本归档，再原子更新原有的分发路径。
+ln "$WORK/image.dmg" "$DMG"
+cp "$DMG" "$WORK/latest.dmg"
+mv -f "$WORK/latest.dmg" LiveWallpaper.dmg
 SIZE=$(du -h "$DMG" | cut -f1)
 echo "==> 完成: $(pwd)/$DMG ($SIZE)"
 echo "    分发给用户:发这个 .dmg;用户按里面「② 如何打开(必读).txt」操作即可。"
