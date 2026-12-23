@@ -44,7 +44,18 @@ PRELUDE = r"""
 #define mul(a,b) ((b)*(a))
 """
 
+# The runtime worker installs a read-only virtual tree. Never fall through to disk
+# for paths from a scene, even when an include or a shader stage is missing.
+virtual_files = None
+
+def exists(path):
+    if virtual_files is not None:
+        return path in virtual_files
+    return os.path.exists(path)
+
 def read(path):
+    if virtual_files is not None:
+        return virtual_files[path]
     with open(path, encoding="utf-8", errors="ignore") as f:
         return f.read()
 
@@ -92,12 +103,14 @@ def inline_includes(src, seen=None, search_dirs=None):
             if name in seen:
                 continue
             seen.add(name)
-            p = next((os.path.join(d, name) for d in dirs if os.path.exists(os.path.join(d, name))), None)
+            p = next((os.path.join(d, name) for d in dirs if exists(os.path.join(d, name))), None)
             if p:
                 out.append(f"// >>> include {name}")
                 out.append(inline_includes(read(p), seen, search_dirs))
                 out.append(f"// <<< end {name}")
             else:
+                if virtual_files is not None:
+                    raise ValueError(f"missing include {name}")
                 out.append(f"// MISSING include {name}")
         else:
             out.append(line)
@@ -235,10 +248,12 @@ def _rename_main_locals_shadowing_varyings(src):
     for main_index, (start, end) in reversed(list(enumerate(spans))):
         body = src[start:end]
         for name in sorted(varying_names):
+            # Ignore declarations in comments while preserving offsets into body.
+            code = re.sub(r"//[^\n]*|/\*.*?\*/", lambda m: " " * len(m[0]), body, flags=re.S)
             decl = re.search(
                 r'\b(?:float|double|int|uint|bool|vec[234]|ivec[234]|uvec[234]|mat[234])\s+'
                 + re.escape(name) + r'\b(?=\s*[=;])',
-                body,
+                code,
             )
             if not decl:
                 continue
@@ -1046,6 +1061,18 @@ def shadow_written_inputs(body):
     body = re.sub(r'(\bvoid\s+main\s*\(\s*\)\s*\{)', lambda mm: mm.group(1) + copies, body)
     return body
 
+def allow_macro_redefinition(src):
+    """Preserve source order when a local macro replaces one from a WE header."""
+    seen = set()
+    def redefine(match):
+        key = match.group(1)
+        if key in seen:
+            return "#undef " + key + "\n" + match.group()
+        seen.add(key)
+        return match.group()
+    return re.sub(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", redefine, src, flags=re.M)
+
+
 def preprocess(path, stage, combos, vary_locs, search_dirs=None, link_src=None, bound_slots=None):
     """link_src:对端 stage(frag→vert / vert→frag)已 include 展开的源,用于链接驱动的 varying 兼容
     (item 4)。调用方(main / build 脚本)已为 collect_varyings 算过两 stage 源,顺带传进来即可。
@@ -1080,9 +1107,14 @@ def preprocess(path, stage, combos, vary_locs, search_dirs=None, link_src=None, 
     if stage == "frag":
         body = shadow_written_inputs(body)      # frag 写 `in` varying → 改可写局部拷贝(HLSL 语义)
     body = balance_ifdefs(body)                 # 修补源里 #if/#endif 不配对(body 含全部预处理指令,header 无)
+    if virtual_files is not None and any(
+            not re.fullmatch(r"[A-Z_][A-Z_0-9]*", k) or
+            not re.fullmatch(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", str(v))
+            for k, v in upper.items()):
+        raise ValueError("invalid combo name or value")
     combo_defs = "\n".join(f"#define {k} {v}" for k, v in upper.items())
     header = f"#version 450\n{PRELUDE}\n{combo_defs}\n{ubo}\n{samplers}\n{out_decl}\n"
-    return header + body
+    return allow_macro_redefinition(header + body) if virtual_files is not None else header + body
 
 def _fix_agx_oscilloscope(msl):
     """AGX Metal 后端崩溃后处理(audio_responsive_oscilloscope 等音频频谱 shader)。

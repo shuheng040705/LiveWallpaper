@@ -14,6 +14,21 @@ extension SceneSource {
         return data(for: path)
     }
 
+    /// Cap compiler input before copying a mapped slice or reading a loose file.
+    func boundedData(for path: String, limit: Int, prefixOnly: Bool = false) -> Data? {
+        if let folder = self as? FolderSceneSource {
+            guard let url = folder.fileURL(for: path),
+                  (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                  let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+            defer { try? handle.close() }
+            guard let bytes = try? handle.read(upToCount: prefixOnly ? limit : limit + 1),
+                  bytes.count <= limit else { return nil }
+            return bytes
+        }
+        guard let bytes = textureData(for: path), prefixOnly || bytes.count <= limit else { return nil }
+        return Data(bytes.prefix(limit))
+    }
+
     /// 读取并解析某个内部 JSON 文件。
     func json(for relativePath: String) -> [String: Any]? {
         guard let d = data(for: relativePath),
@@ -34,6 +49,11 @@ final class FolderSceneSource: SceneSource {
     }
 
     func data(for relativePath: String) -> Data? {
+        guard let url = fileURL(for: relativePath) else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
+    fileprivate func fileURL(for relativePath: String) -> URL? {
         let normalized = relativePath.replacingOccurrences(of: "\\", with: "/")
         guard !normalized.isEmpty,
               !normalized.hasPrefix("/"),
@@ -44,17 +64,18 @@ final class FolderSceneSource: SceneSource {
         let resolvedParts = resolved.pathComponents
         guard resolvedParts.count > resolvedRootComponents.count,
               resolvedParts.starts(with: resolvedRootComponents) else { return nil }
-        return try? Data(contentsOf: resolved)
+        return resolved
     }
 
     var allPaths: [String] {
         let fm = FileManager.default
-        guard let en = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey]) else { return [] }
+        // A URL enumerator may resolve /var to /private/var. Taking a fixed
+        // prefix off that absolute URL corrupts shader names and cache keys.
+        guard let en = fm.enumerator(atPath: root.path) else { return [] }
         var paths: [String] = []
-        let baseLen = root.path.count + 1
-        for case let u as URL in en {
-            if (try? u.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true, u.path.count > baseLen {
-                paths.append(String(u.path.dropFirst(baseLen)))
+        for case let path as String in en {
+            if en.fileAttributes?[.type] as? FileAttributeType == .typeRegular {
+                paths.append(path)
             }
         }
         return paths

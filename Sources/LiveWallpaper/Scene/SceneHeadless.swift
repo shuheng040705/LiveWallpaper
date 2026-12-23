@@ -332,6 +332,16 @@ enum SceneHeadless {
         if max(w, h) > longSide { let s = Double(longSide)/Double(max(w,h)); w = Int(Double(w)*s); h = Int(Double(h)*s) }
         let ok = engine.renderFramesToPNG(width: w, height: h, frames: n, dt: 1.0/60.0,
                                           outURL: URL(fileURLWithPath: outPath))
+        if WPEnv.vars["WP_FX_REPORT"] != nil {
+            let report: [String: Any] = [
+                "compiled": doc.runtimeEffects.entries.values.map(\.key).sorted(),
+                "drawn": engine.runtimeDraws.sorted(), "errors": doc.runtimeEffects.errors,
+                "gaps": engine.renderGaps
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) {
+                print("FXREPORT " + String(decoding: data, as: UTF8.self))
+            }
+        }
         print(ok ? "WROTE \(outPath) (\(w)x\(h)) after \(n) frames" : "FAILED")
         exit(ok ? 0 : 1)
     }

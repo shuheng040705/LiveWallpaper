@@ -1,7 +1,22 @@
 import XCTest
+import ImageIO
 @testable import LiveWallpaper
 
 final class TexDecoderTests: XCTestCase {
+
+    func testJPEGWithEXIFRotationUsesOrientedTextureDimensions() throws {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 8, height: 16, bitsPerComponent: 8,
+                                              bytesPerRow: 32, space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let data = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, try XCTUnwrap(context.makeImage()),
+                                   [kCGImagePropertyOrientation: 6] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        let decoded = try XCTUnwrap(SceneRenderEngine.decodeEncodedRGBA(data as Data))
+        XCTAssertEqual(decoded.w, 16)
+        XCTAssertEqual(decoded.h, 8)
+    }
 
     // MARK: - Helpers
 

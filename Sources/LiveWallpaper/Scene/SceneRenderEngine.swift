@@ -291,14 +291,14 @@ private struct GPULayer {
     var audioBars: AudioBarsDesc? = nil   // 音频频谱条;非 nil 时每帧按音频重画纹理
     var effectMask: MTLTexture? = nil   // 主层水面遮罩(cursorripple 折射限定用,取首个遮罩)
     var effectMasks: [MTLTexture?] = []  // **逐特效**遮罩(与 effects 对齐);各 effect 用自己的 opacitymask
-    var effectAux: [[Int: MTLTexture]] = []  // **逐特效**全部辅助贴图(与 effects 对齐):slot→纹理。
+    var effectAux: [[EffectTextureSlot: MTLTexture]] = []  // **逐特效**全部辅助贴图(与 effects 对齐):slot→纹理。
     // 逐特效辅助贴图的 g_TextureNResolution 覆写(slot→(容器w,h,内容w,h))。仅 freeimage 且容器≠内容的 .tex 需要
     // (真 WE 对这类纹理按头部喂分辨率、GPU 纹理却是内容尺寸 → UV 被压到内容上半部;lwe 特判修正=1 ≠ 真 WE)。
-    var effectAuxRes: [[Int: SIMD4<Float>]] = []
+    var effectAuxRes: [[EffectTextureSlot: SIMD4<Float>]] = []
                                              // 喂给 WEEffectChain 的 g_Texture<slot>(opacitymask/法线/相位/流向等)。
     var texFlags: TexFlags? = nil            // 图层贴图的真实 WE flags(主 pass + 特效 g_Texture0 采样器)
     var effectMaskFlags: [TexFlags?] = []    // **逐特效**遮罩贴图 flags(与 effects 对齐)
-    var effectAuxFlags: [[Int: TexFlags]] = []  // **逐特效**辅助贴图 flags(slot→flags,与 effects 对齐)
+    var effectAuxFlags: [[EffectTextureSlot: TexFlags]] = []  // **逐特效**辅助贴图 flags(slot→flags,与 effects 对齐)
     var useWE = false                   // 该层有任一可跑的真 WE 特效 → 跑 WEEffectChain 产出 effectedTexture
     var frameBufferInput = false        // composelayer/_rt_FullFrameBuffer:特效链输入=下方已合成整帧场景(打雷等)
     // 以本 composelayer 为 parent 的粒子组下标(scene `parent` 指向本层 id 且本层 frameBufferInput)。
@@ -341,7 +341,7 @@ private struct GPULayer {
     var puppetBaseTexture: MTLTexture? = nil
     // Puppet effect 的辅助贴图通常按原始 atlas UV 绘制。首遍组装人物时把同宽高比的遮罩/流向图
     // 通过同一动态网格映射到 local 空间，后续 effect 优先采这些纹理，避免遮罩错投到脸部。
-    var puppetWarpedEffectAux: [[Int: MTLTexture]] = []
+    var puppetWarpedEffectAux: [[EffectTextureSlot: MTLTexture]] = []
     // 自绘光束(lightshafts)扩大合成 quad 的专属顶点缓冲([x,y,u,v]×4,strip 序):pos 仍单位 quad [-0.5,0.5]
     //   (matModel 缩到 S'=k⊙canvas),但 UV 重映射到 [0.5±0.5k] → 中心 [0,1] 光束落同屏幕像素、出 [0,1] 处
     //   clamp 羽化(见 SceneModel.lsUVScale)。非光束层为 nil → 合成走默认 quadBuffer(UV[0,1],零变化)。
@@ -1107,6 +1107,8 @@ final class SceneRenderEngine {
     // MARK: - 加载场景
 
     func load(document: SceneDocument, source: SceneSource) {
+        weEffects?.installRuntime(document.runtimeEffects)
+        postTextures.removeAll()
         weEffects?.resetSceneCaches()
         lastEncodeSize = (0, 0)
         auditLines.removeAll()   // 渲染审计:新场景重新收集加载期事件/警告
@@ -1232,9 +1234,9 @@ final class SceneRenderEngine {
         // imageLayerComposite 表。WP_NO_COMPOSITE_AUX=1 退回(连生产层都不建,回到「依赖未实现」缺口)。
         var compositeProducerIds = Set<Int>()
         if WPEnv.vars["WP_NO_COMPOSITE_AUX"] == nil {
-            for l in document.layers {
-                for e in l.effects {
-                    for (_, ref) in e.weAux where ref.hasPrefix("_rt_imageLayerComposite_") {
+            for list in document.layers.map(\.effects) + [document.postChain.filter { $0.runtimeKey != nil }] {
+                for e in list {
+                    for (_, ref) in e.textureRefs where ref.hasPrefix("_rt_imageLayerComposite_") {
                         if let sid = Self.compositeSourceId(ref) { compositeProducerIds.insert(sid) }
                     }
                 }
@@ -1357,7 +1359,7 @@ final class SceneRenderEngine {
                 }
                 tex = t.0
                 textState = TextLayerState(desc: td, lastString: TextLayerRenderer.currentString(td))
-            } else if layer.isSolid, layer.effects.contains(where: { weEffects?.usesAudioSpectrum($0.weName, combos: $0.weCombos as [String: Any]) == true }) {
+            } else if layer.isSolid, layer.effects.contains(where: { weEffects?.usesAudioSpectrum($0.shaderKey, combos: $0.weCombos as [String: Any]) == true }) {
                 // 音频可视化 solidlayer(如 audioline,非标准 Simple_Audio_Bars):用**透明**底,真 WE shader 据
                 // 系统频谱在其上画曲线(无曲线处透明),叠在场景上(用白底会变白块)。需音频捕获。
                 // 底纹理分辨率 = **层实际尺寸**(非旧的固定 1024×512):① audioline 曲线粗细按归一化设(如 0.001),
@@ -1468,7 +1470,7 @@ final class SceneRenderEngine {
             // 只收紧 opacity 的辅助遮罩；水流法线/相位/X-Ray 等数据贴图绝不能拿内容 alpha 相乘。
             let composeOpacityRefs = Set(layer.effects
                 .filter { $0.kind == .opacity }
-                .flatMap { $0.weAux.values })
+                .flatMap { $0.textureRefs.values })
             var composeContentResolved = false
             var composeContentRGBA: (px: [UInt8], w: Int, h: Int)? = nil
             func resolveComposeContentRGBA() -> (px: [UInt8], w: Int, h: Int)? {
@@ -1491,9 +1493,7 @@ final class SceneRenderEngine {
             }
             func auxTex(_ ref: String) -> MTLTexture? {
                 if let t = auxCache[ref] { return t }
-                let blob = source.data(for: "materials/\(ref).tex")
-                    ?? source.data(for: ref.hasSuffix(".tex") ? ref : "\(ref).tex")
-                    ?? BuiltinAssets.shared.textureData(forReference: ref)
+                let blob = Self.auxiliaryData(ref, source: source)
                 // dataTexture:辅助槽是流向场/法线/相位等**数据贴图**,RG88 须保留双通道 (R,G),
                 // 不能当「亮度+alpha」(否则 waterflow 的垂直 G 分量被丢 → 屋檐水流不流不下落)。
                 guard let b = blob, let dec0 = TexDecoder.decodeFirstMipWithFlags(b, dataTexture: true) else {
@@ -1561,25 +1561,7 @@ final class SceneRenderEngine {
                 //   子贴图铺成大扇片盖脸。喂真实尺寸后 scale=层/子贴图 → 子贴图按原始大小落位(SCALE=0 原始尺寸语义)。
                 //   freeimage 容器≠内容时，下方会按“实际 GPU 纹理 + 有效内容”重新确认。WP_NO_AUX_RES=1
                 //   退回旧(层尺寸)作 A/B。
-                if WPEnv.vars["WP_NO_AUX_RES"] == nil {
-                    auxResCache[ref] = SIMD4(Float(t.width), Float(t.height), Float(t.width), Float(t.height))
-                }
-                // freeimage 的 xy 必须描述**实际上传的 GPU 纹理**，zw 描述其中有效图像区域。我们通过
-                // MTKTextureLoader 上传内嵌 PNG/JPG，GPU 纹理已经是内容尺寸，并没有保留 .tex 的 POT padding。
-                // 旧代码却把 xy 写成头部容器尺寸：御剑「影子」实际 4096×2296，谎报 4096×4096 后
-                // opacity.vert 又乘一次 2296/4096，只采到遮罩上 56%，于是“身体”音频条横穿脸部且整体上移。
-                // 按实际上传尺寸解析后：当前无 padding → xyzw 都是内容尺寸；未来若上传保留 padding，
-                // helper 仍会用真实 GPU 尺寸配合有效区尺寸。WP_NO_FIF_RES=1 保留为诊断退回。
-                if WPEnv.vars["WP_NO_FIF_RES"] == nil,
-                   let info = TexDecoder.headerInfo(b), info.freeImage,
-                   (info.texW != info.imgW || info.texH != info.imgH) {
-                    auxResCache[ref] = WEAuxTextureResolution.resolve(
-                        uploadedWidth: t.width,
-                        uploadedHeight: t.height,
-                        imageWidth: info.imgW,
-                        imageHeight: info.imgH
-                    )
-                }
+                auxResCache[ref] = Self.auxiliaryResolution(t, blob: b)
                 return t
             }
             // 诊断用的 region 裁切路径（生产默认关闭）。正常路径直接让 opacity.vert 按上方
@@ -1646,27 +1628,18 @@ final class SceneRenderEngine {
                 auditLines.append("ℹ️ 层id=\(layer.id) 遮罩\(ref) → 画布对位(WE alpha*=mask 不反相\(doInv ? "/已反相" : "")) 裁\(cw)x\(chh)")
                 return t
             }
-            let effectAux: [[Int: MTLTexture]] = layer.effects.map { eff in
-                var m: [Int: MTLTexture] = [:]
-                for (slot, ref) in eff.weAux {
-                    if let ct = composeMaskTex(ref) { m[slot] = ct }
-                    else if let t = auxTex(ref) { m[slot] = t }
+            let effectAux = layer.effects.map { eff in
+                eff.textureRefs.compactMapValues { ref in
+                    ref.hasPrefix("_rt_imageLayerComposite_") ? nil : (composeMaskTex(ref) ?? auxTex(ref))
                 }
-                return m
             }
-            let effectAuxFlags: [[Int: TexFlags]] = layer.effects.map { eff in
-                var m: [Int: TexFlags] = [:]
-                for (slot, ref) in eff.weAux { if let f = auxFlagsCache[ref] ?? nil { m[slot] = f } }
-                return m
+            let effectAuxFlags = layer.effects.map { eff in
+                eff.textureRefs.compactMapValues { auxFlagsCache[$0] ?? nil }
             }
-            let effectAuxRes: [[Int: SIMD4<Float>]] = layer.effects.map { eff in
-                var m: [Int: SIMD4<Float>] = [:]
-                for (slot, ref) in eff.weAux { if let r = auxResCache[ref] { m[slot] = r } }
-                return m
+            let effectAuxRes = layer.effects.map { eff in
+                eff.textureRefs.compactMapValues { auxResCache[$0] }
             }
 
-            // 尺寸:文本层若有显式盒子(WE size×scale),屏上大小 = 字形纵横比适配进盒子;
-            // 否则(普通图层 / 无 size 的 autosize 文本)= sizePx(或纹理像素)× scale。
             var size: SIMD2<Float>
             var effSize: SIMD2<Float>
             var textBox: SIMD2<Float>? = nil
@@ -1802,12 +1775,12 @@ final class SceneRenderEngine {
             let effAuxFlags = Array(effectAuxFlags.prefix(kMaxLayerEffects))
             let effAuxRes = Array(effectAuxRes.prefix(kMaxLayerEffects))
             let hasRunnableWE = effs.contains {
-                !Self.weDenied.contains($0.weName) && (weEffects?.has($0.weName) ?? false)
+                !Self.weDenied.contains($0.weName) && (weEffects?.has($0.shaderKey) ?? false)
             }
             // 构建期特效诊断:带特效的层各打一行(场景加载只走一次,无刷屏)。没出现在这里的 pkg 特效宿主
             // = LayerDesc 没建成 GPULayer(父链隐藏/贴图失败等),与 FXDIAG(运行期)互补成完整链路日志。
             if !layer.effects.isEmpty {
-                let detail = layer.effects.map { "\($0.weName):\((weEffects?.has($0.weName) ?? false) ? "有" : "无manifest")" }
+                let detail = layer.effects.map { "\($0.weName):\((weEffects?.has($0.shaderKey) ?? false) ? "有" : "无manifest")" }
                 Log.write("FXBUILD layer=\(layer.id)(\(layer.name)) effs=\(layer.effects.count)→GPU\(effs.count) runnable=\(hasRunnableWE) [\(detail.joined(separator: ", "))]")
             }
             // 对象级 brightness(WE g_Brightness,ObjectParser.cpp:293,默认 1)。WE 在材质 pass 里
@@ -1867,19 +1840,7 @@ final class SceneRenderEngine {
                     switch tdec.tex {
                     case .rgba8(let p, let w, let h): srgba = (p, w, h)
                     case .encoded(let data):   // format 0 完整 PNG/JPG → 解 CPU RGBA 供虹膜色采样
-                        if let isrc = CGImageSourceCreateWithData(data as CFData, nil),
-                           let cg = CGImageSourceCreateImageAtIndex(isrc, 0, nil) {
-                            let cw = cg.width, ch = cg.height
-                            var buf = [UInt8](repeating: 0, count: cw * ch * 4)
-                            buf.withUnsafeMutableBytes { ptr in
-                                if let ctx = CGContext(data: ptr.baseAddress, width: cw, height: ch, bitsPerComponent: 8,
-                                                       bytesPerRow: cw * 4, space: CGColorSpaceCreateDeviceRGB(),
-                                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
-                                    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cw, height: ch))
-                                }
-                            }
-                            srgba = (buf, cw, ch)
-                        }
+                        srgba = Self.decodeEncodedRGBA(data)
                     default: break
                     }
                     if let s = srgba { mesh.computeIrisColorMask(px: s.px, width: s.w, height: s.h) }
@@ -2345,7 +2306,7 @@ final class SceneRenderEngine {
                 for e in g.effects {
                     // 只查**场景显式请求**的 combo(非引擎 occupancy/MASK 隐式派生)→ 避免 texture_override ENABLE
                     //   等隐式 combo 误报(它们走特殊路径/默认即对)。见白影 3497488774 调查。
-                    let bad = we.unsupportedCombos(e.weName, combos: e.weSceneCombos as [String: Any])
+                    let bad = we.unsupportedCombos(e.shaderKey, combos: e.weSceneCombos as [String: Any])
                     guard !bad.isEmpty else { continue }
                     let dedup = "\(e.weName)|\(bad.joined(separator: ","))"
                     if seenCombo.insert(dedup).inserted {
@@ -2367,7 +2328,21 @@ final class SceneRenderEngine {
         cameraShakeSpeed = document.cameraShakeSpeed
         // 后处理:优先跑该壁纸 fullscreenlayer 上的**真** WE 特效链(bloom+filmgrain+localcontrast 等,
         // 转译 shader 多 pass),只保留转译引擎(weEffects)已覆盖的可见 effect,按 scene 顺序。
-        postChain = document.postChain.filter { !$0.weName.isEmpty && (weEffects?.has($0.weName) ?? false) }
+        postChain = document.postChain.filter { !$0.weName.isEmpty && (weEffects?.has($0.shaderKey) ?? false) }
+        for (idx, effect) in postChain.enumerated() where effect.runtimeKey != nil {
+            var bindings = Array(repeating: WEEffectChain.TextureBindings(), count: effect.texturePassCount)
+            for (slot, ref) in effect.textureRefs where !ref.hasPrefix("_rt_imageLayerComposite_") {
+                guard let blob = Self.auxiliaryData(ref, source: source),
+                      let decoded = TexDecoder.decodeFirstMipWithFlags(blob, dataTexture: true),
+                      let texture = makeTexture(decoded.tex, loader: loader) else {
+                    addLoadGap("后处理「\(effect.weName)」辅助贴图加载失败 \(ref)")
+                    continue
+                }
+                bindings[slot.pass].bind(slot.name, texture: texture, flags: decoded.flags,
+                                         resolution: Self.auxiliaryResolution(texture, blob: blob))
+            }
+            postTextures[idx] = bindings
+        }
         // 后处理之上的图层(时钟/日期/UI 文本等):postChain 跑完后再叠,不被后处理染暗(WE 语义)。
         //   SceneModel 已按 layers[] 末尾连续区间打了 abovePost 标记(跳过解码失败层后引擎序仍保连续)→ 取首个 abovePost 层
         //   作起点。仅当后处理链真有效(postChain 非空)才启用;逃生开关 WP_NO_ABOVEPOST=1 退回旧整帧后处理。
@@ -2447,7 +2422,7 @@ final class SceneRenderEngine {
         func effectUsesAudio(_ e: LayerEffect) -> Bool {
             // ① AUDIOPROCESSING combo 非 0;② 或 effect 直接声明 g_AudioSpectrum*(如 audioline,无此 combo)。
             if let v = e.weCombos["AUDIOPROCESSING"], (Int(v) ?? 0) != 0 { return true }
-            return weEffects?.usesAudioSpectrum(e.weName, combos: e.weCombos as [String: Any]) ?? false
+            return weEffects?.usesAudioSpectrum(e.shaderKey, combos: e.weCombos as [String: Any]) ?? false
         }
         // 基础材质(genericimage)自身可带 AUDIOPROCESSING combo(频谱可视化直接做在 material pass,
         // 而非 effect)。此前只看 LayerEffect.weCombos,漏判这类壁纸 → currentAudio16 空 → 材质频谱恒 0、不出条。
@@ -2745,9 +2720,9 @@ final class SceneRenderEngine {
         // ① 图层特效(与 encodeLweScene 的 run 门控一致:has && !denied && !fxSkip)。
         for layer in layers where layer.useWE {
             for eff in layer.effects {
-                guard we.has(eff.weName), !Self.weDenied.contains(eff.weName),
+                guard we.has(eff.shaderKey), !Self.weDenied.contains(eff.weName),
                       !Self.fxSkip.contains(eff.weName) else { continue }
-                we.prewarm(effect: eff.weName, combos: eff.weCombos as [String: Any]); n += 1
+                we.prewarm(effect: eff.shaderKey, combos: eff.weCombos as [String: Any]); n += 1
             }
             // 转译材质层(genericimage2/3/4 → encodeMaterialLayer 路径)。
             if let sh = layer.materialShader,
@@ -2757,7 +2732,7 @@ final class SceneRenderEngine {
         }
         // ② 后处理链特效(opacity 走 mixTextures 不建特效管线,跳过 —— 与 render 一致)。
         for eff in postChain where eff.weName != "opacity" {
-            we.prewarm(effect: eff.weName, combos: eff.weCombos as [String: Any]); n += 1
+            we.prewarm(effect: eff.shaderKey, combos: eff.weCombos as [String: Any]); n += 1
         }
         Log.write("scene: FX 管线预热 \(n) 个特效/材质,耗时 \(String(format: "%.0f", (CFAbsoluteTimeGetCurrent() - _t0) * 1000))ms(管线建在加载期、不在渲染线程 → 消除选壁纸后首几帧卡顿)")
     }
@@ -2787,10 +2762,13 @@ final class SceneRenderEngine {
                 var line = "    eff[\(ei)] \(e.weName.isEmpty ? "❌未映射" : e.weName)"
                 if !e.weName.isEmpty {
                     if Self.weDenied.contains(e.weName) { line += " ❌denied" }
-                    else if !(weEffects?.has(e.weName) ?? false) { line += " ❌manifest缺失(未转译)" }
+                    else if !(weEffects?.has(e.shaderKey) ?? false) { line += " ❌manifest缺失(未转译)" }
                 }
                 if !e.weCombos.isEmpty { line += " combos=\(e.weCombos.sorted(by: { $0.key < $1.key }).map { "\($0)=\($1)" }.joined(separator: ","))" }
-                if !e.weAux.isEmpty { line += " aux=\(e.weAux.sorted(by: { $0.key < $1.key }).map { "g_Texture\($0.key)←\($0.value)" }.joined(separator: ","))" }
+                if !e.textureRefs.isEmpty {
+                    let refs = e.textureRefs.map { slot, ref in "pass\(slot.pass).\(slot.name)←\(ref)" }
+                    line += " aux=" + refs.sorted().joined(separator: ",")
+                }
                 L.append(line)
             }
         }
@@ -2865,6 +2843,7 @@ final class SceneRenderEngine {
     private var postProcess: PostProcess?
     /// 真 WE 后处理链(fullscreenlayer 上的 bloom+filmgrain+localcontrast 等转译特效),按 scene 顺序。
     private var postChain: [LayerEffect] = []
+    private var postTextures: [Int: [WEEffectChain.TextureBindings]] = [:]
     /// ⭐早段后处理(渲染序在场景中部的 fullscreenlayer,如白影 238「天空后处理」):cutoff = 其下方图层数,
     ///   earlyPostRange = 属于该早段的 postChain 下标区间(连续前缀)。该早段只染下方 [0..<earlyPostCutoff] 层
     ///   (天空背景),人物层在其上正常叠加、不被早段染暗。-1/nil = 无早段(行为同旧:全帧后处理)。
@@ -2946,7 +2925,7 @@ final class SceneRenderEngine {
                     aux["g_Texture\(slot)"] = t; flags["g_Texture\(slot)"] = lutFlags
                     if let r = lut.auxRes[slot] { auxRes["g_Texture\(slot)Resolution"] = r }
                 }
-                if let out = we.run(effect: eff.weName, input: current, pkgParams: p,
+                if let out = we.run(effect: eff.shaderKey, input: current, pkgParams: p,
                                     combos: eff.weCombos as [String: Any], auxTextures: aux,
                                     auxResolutions: auxRes, texFlags: flags, paramsPerPass: [p],
                                     time: currentTime, cursor: cursorUV,
@@ -2954,9 +2933,10 @@ final class SceneRenderEngine {
                                     audio: currentAudio, commandBuffer: cmd) {
                     current = out
                 }
-            } else if let out = we.run(effect: eff.weName, input: current,
+            } else if let out = we.run(effect: eff.shaderKey, input: current,
                                        pkgParams: eff.weParams as [String: Any],
                                        combos: eff.weCombos as [String: Any],
+                                       passTextures: postBindings(postIdx),
                                        paramsPerPass: eff.weParamsPerPass.map { $0 as [String: Any] },
                                        time: currentTime, cursor: cursorUV,
                                        parallaxCursor: parallaxCursorUV,
@@ -4246,6 +4226,8 @@ final class SceneRenderEngine {
     private func addLoadGap(_ s: String) {
         if WPEnv.vars["WP_NO_LOAD_GAPS"] == nil, !loadGaps.contains(s) { loadGaps.append(s) }
     }
+    var runtimeDraws: Set<String> { weEffects?.runtimeDraws ?? [] }
+
     var renderGaps: [String] {
         var out: [String] = []   // 全表去重(同名 composelayer 多对象会产生相同串,折叠成一条)
         for g in renderGapsBase + loadGaps where !out.contains(g) { out.append(g) }
@@ -4300,11 +4282,11 @@ final class SceneRenderEngine {
     private static func solidEffectCanvasSize(_ layer: LayerDesc, weEffects: WEEffectChain?) -> (Int, Int)? {
         guard layer.isSolid, !layer.frameBufferInput else { return nil }
         // 音频频谱 solidlayer 已由透明底图路径处理(见上)。
-        if layer.effects.contains(where: { weEffects?.usesAudioSpectrum($0.weName, combos: $0.weCombos as [String: Any]) == true }) { return nil }
+        if layer.effects.contains(where: { weEffects?.usesAudioSpectrum($0.shaderKey, combos: $0.weCombos as [String: Any]) == true }) { return nil }
         // 非空间(逐像素一致)的纯颜色特效名:这些在 1×1 上即可,不需层尺寸画布。
         let uniformOnly: Set<String> = ["tint", "opacity", "pulse"]
         let hasSpatialFX = layer.effects.contains { eff in
-            guard !eff.weName.isEmpty, weEffects?.has(eff.weName) == true else { return false }
+            guard !eff.weName.isEmpty, weEffects?.has(eff.shaderKey) == true else { return false }
             // opacity/tint 这类"逐像素一致"特效一旦绑了 opacitymask(MASK combo,如背景白 solidlayer 的
             //   opacity_mask 左透明右白)就变成**空间渐变** → 需层尺寸画布让 mask 逐像素生效;1×1 底会把 mask
             //   采样塌成单点 → 渐变丢失、整层均匀白(玛奇玛 3725148661 背景该是左暗右亮渐变露出黑 clearcolor、
@@ -4418,10 +4400,28 @@ final class SceneRenderEngine {
         return (out, nw, nh)
     }
 
+    /// MTKTextureLoader rejects some EXIF orientations. Use ImageIO to apply the
+    /// rotation/mirror at full resolution, including when CPU effects sample the image.
+    private static func encodedImage(_ data: Data, requireTransform: Bool = false) -> CGImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              (1...16384).contains(width), (1...16384).contains(height) else { return nil }
+        guard let orientation = props[kCGImagePropertyOrientation] as? Int, (2...8).contains(orientation) else {
+            return requireTransform ? nil : CGImageSourceCreateImageAtIndex(src, 0, nil)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(width, height)
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary)
+    }
+
     /// 把编码图片(PNG/JPG)解成 RGBA8 像素。失败返回 nil。
     static func decodeEncodedRGBA(_ data: Data) -> (px: [UInt8], w: Int, h: Int)? {
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
-              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        guard let img = encodedImage(data) else { return nil }
         let w = img.width, h = img.height
         var px = [UInt8](repeating: 0, count: w * h * 4)
         let cs = CGColorSpaceCreateDeviceRGB()
@@ -4449,7 +4449,9 @@ final class SceneRenderEngine {
                 .generateMipmaps: true,
                 .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue)
             ]
-            return try? loader.newTexture(data: data, options: opts)
+            if let tex = try? loader.newTexture(data: data, options: opts) { return tex }
+            guard let image = Self.encodedImage(data, requireTransform: true) else { return nil }
+            return try? loader.newTexture(cgImage: image, options: opts)
         case .rgba8(let pixels, let w, let h):
             // 纹理质量:超过上限的大纹理在上传前下采样,省显存/带宽(小纹理不变)。
             var px = pixels, tw = w, th = h
@@ -5282,6 +5284,43 @@ final class SceneRenderEngine {
     /// 算单个图层的 effectedTexture(供 runLayerEffects 旧路径 与 A 的 encodeLweScene 交错路径共用)。
     /// sceneInput:frameBufferInput 层的「下方场景」输入——nil → compositeSceneBelow(旧路径重渲);
     /// A 路径传入累积到该层之下的持久 lweSceneFBO(忠实对齐 lwe 读 _rt_FullFrameBuffer)。
+    private static func auxiliaryData(_ ref: String, source: SceneSource) -> Data? {
+        source.textureData(for: "materials/\(ref).tex")
+            ?? source.textureData(for: ref.hasSuffix(".tex") ? ref : "\(ref).tex")
+            ?? BuiltinAssets.shared.textureData(forReference: ref)
+    }
+
+    private static func auxiliaryResolution(_ t: MTLTexture, blob: Data) -> SIMD4<Float>? {
+        if WPEnv.vars["WP_NO_FIF_RES"] == nil,
+           let info = TexDecoder.headerInfo(blob), info.freeImage,
+           info.texW != info.imgW || info.texH != info.imgH {
+            return WEAuxTextureResolution.resolve(uploadedWidth: t.width, uploadedHeight: t.height,
+                                                  imageWidth: info.imgW, imageHeight: info.imgH)
+        }
+        guard WPEnv.vars["WP_NO_AUX_RES"] == nil else { return nil }
+        return SIMD4(Float(t.width), Float(t.height), Float(t.width), Float(t.height))
+    }
+
+    private func bindCompositeTextures(_ effect: LayerEffect, into bindings: inout [WEEffectChain.TextureBindings],
+                                       diagnostic: (String) -> Void = { _ in }) {
+        guard WPEnv.vars["WP_NO_COMPOSITE_AUX"] == nil else { return }
+        for (slot, ref) in effect.textureRefs where ref.hasPrefix("_rt_imageLayerComposite_") {
+            if let sid = Self.compositeSourceId(ref), let t = imageLayerComposite[sid] {
+                let size = SIMD4(Float(t.width), Float(t.height), Float(t.width), Float(t.height))
+                bindings[slot.pass].bind(slot.name, texture: t, resolution: effect.runtimeKey == nil ? nil : size)
+                diagnostic("COMPOSITE-AUX \(slot.name)←层\(sid)输出(\(t.width)×\(t.height))")
+            } else {
+                diagnostic("COMPOSITE-AUX-MISS \(ref)")
+            }
+        }
+    }
+
+    private func postBindings(_ index: Int) -> [WEEffectChain.TextureBindings] {
+        guard var bindings = postTextures[index] else { return [] }
+        bindCompositeTextures(postChain[index], into: &bindings)
+        return bindings
+    }
+
     private func computeLayerEffect(_ i: Int, sceneInput: MTLTexture?, commandBuffer cmd: MTLCommandBuffer) {
         guard let we = weEffects else { return }
         if layers[i].video != nil, !layers[i].disabledScriptEffects.isEmpty,
@@ -5335,7 +5374,7 @@ final class SceneRenderEngine {
             // 整帧底图特效(frame_builder 的 _rt_FullFrameBuffer):若本层有此类特效,先把该层之下
             // 已合成场景画进 sceneBelowForEffects,供 g_Texture3=backgroundTexture 采样(否则退白→冲白)。
             sceneBelowForEffects = nil
-            if layers[i].effects.contains(where: { we.needsFrameBuffer($0.weName, combos: $0.weCombos as [String: Any]) && !Self.weDenied.contains($0.weName) }) {
+            if layers[i].effects.contains(where: { we.needsFrameBuffer($0.shaderKey, combos: $0.weCombos as [String: Any]) && !Self.weDenied.contains($0.weName) }) {
                 sceneBelowForEffects = compositeSceneBelow(upTo: i, commandBuffer: cmd)
             }
             // g_Texture0 的 flags:仅**第一个**跑的特效拿图层贴图的真实 flags;之后 current 是上一特效
@@ -5354,8 +5393,8 @@ final class SceneRenderEngine {
                 }
                 // 跳过未被转译覆盖 / denylist 的特效(如 cursorripple 走 CursorRippleSim)。
                 // 音频条层:Simple_Audio_Bars(据 currentAudio16 画条)+ perspective(透视)都在此跑。
-                guard we.has(eff.weName), !Self.weDenied.contains(eff.weName) else {
-                    fxDiag(we.has(eff.weName) ? "SKIP-denylist" : "SKIP-no-manifest")
+                guard we.has(eff.shaderKey), !Self.weDenied.contains(eff.weName) else {
+                    fxDiag(we.has(eff.shaderKey) ? "SKIP-denylist" : "SKIP-no-manifest")
                     continue
                 }
                 if Self.fxSkip.contains(eff.weName) { fxDiag("SKIP-env"); continue }   // 诊断:WP_SKIP_FX 跳过
@@ -5364,54 +5403,27 @@ final class SceneRenderEngine {
                 // 辅助贴图(opacitymask/法线/流向等)按其 [0,1] UV 直接绑 g_Texture<slot> —— lwe 里 effect frag
                 // 用与 g_Texture0 同一 v_TexCoord(层 [0,1])采样它们(CPass setupUniforms 无区域裁剪),故不裁。
                 // (此前 regionFit 把全画布遮罩裁到 region = 配合自创裁场景路径,lwe 无此步,已随 region-fit 一并删。)
-                var auxTextures: [String: MTLTexture] = [:]
+                var bindings = Array(repeating: WEEffectChain.TextureBindings(), count: eff.texturePassCount)
+                if let primaryFlags {
+                    for pi in bindings.indices { bindings[pi].flags["g_Texture0"] = primaryFlags }
+                }
                 if ei < auxes.count {
                     for (slot, tex) in auxes[ei] {
                         let warped = ei < warpedAuxes.count ? warpedAuxes[ei][slot] : nil
-                        auxTextures["g_Texture\(slot)"] = warped ?? tex
+                        let flags = warped == nil && ei < auxFlags.count ? auxFlags[ei][slot] : nil
+                        let res = ei < layers[i].effectAuxRes.count ? layers[i].effectAuxRes[ei][slot] : nil
+                        bindings[slot.pass].bind(slot.name, texture: warped ?? tex, flags: flags, resolution: res)
                     }
                 }
-                // ⭐render 期解析跨层命名渲染目标 `_rt_imageLayerComposite_<id>_a`:build 期 auxTex 解析不了(纹理未产出),
-                // 这里从 imageLayerComposite 表取生产层(场景序在前,本帧已跑)的输出绑到 g_Texture<slot>。WP_NO_COMPOSITE_AUX=1 退回。
-                if WPEnv.vars["WP_NO_COMPOSITE_AUX"] == nil {
-                    for (slot, ref) in eff.weAux where ref.hasPrefix("_rt_imageLayerComposite_") {
-                        if let sid = Self.compositeSourceId(ref), let t = imageLayerComposite[sid] {
-                            auxTextures["g_Texture\(slot)"] = t
-                            fxDiag("COMPOSITE-AUX g_Texture\(slot)←层\(sid)输出(\(t.width)×\(t.height))")
-                        } else {
-                            fxDiag("COMPOSITE-AUX-MISS \(ref)(生产层\(Self.compositeSourceId(ref) ?? -1)本帧未注册=场景序在后?)")
-                        }
-                    }
-                }
-                // freeimage 容器≠内容的辅助贴图:g_Texture<slot>Resolution 按 .tex 头喂(容器,内容)= 真 WE 采样行为。
-                var auxResolutions: [String: SIMD4<Float>] = [:]
-                if ei < layers[i].effectAuxRes.count {
-                    for (slot, r) in layers[i].effectAuxRes[ei] { auxResolutions["g_Texture\(slot)Resolution"] = r }
-                }
-                // 真实 flags → 采样器:g_Texture0 = 图层贴图(仅首个特效跑时);辅助槽 = 各自 .tex 的 flags。
-                // (遮罩在图层路径走 auxTextures 同一通道,故其 flags 已包含在 auxFlags 里;无独立 maskTexture。)
-                var flagsMap: [String: TexFlags] = [:]
-                if let pf = primaryFlags { flagsMap["g_Texture0"] = pf }
-                if ei < auxFlags.count {
-                    for (slot, f) in auxFlags[ei] {
-                        // 组装后的辅助图是标准 local FBO，按 clamp+linear 采样；未组装者沿用包内 flags。
-                        if !(ei < warpedAuxes.count && warpedAuxes[ei][slot] != nil) {
-                            flagsMap["g_Texture\(slot)"] = f
-                        }
-                    }
-                }
-                // 需要整帧底图的特效(frame_builder 的 g_Texture3=_rt_FullFrameBuffer):喂「该层之下
-                // 已合成场景」底图。暂用 sceneBelowTex(下方),空则退该层输入(仍非白,不会冲白)。
-                let fb: MTLTexture? = we.needsFrameBuffer(eff.weName, combos: eff.weCombos as [String: Any]) ? (sceneBelowForEffects ?? layers[i].texture) : nil
+                bindCompositeTextures(eff, into: &bindings, diagnostic: fxDiag)
+                let fb: MTLTexture? = we.needsFrameBuffer(eff.shaderKey, combos: eff.weCombos as [String: Any]) ? (sceneBelowForEffects ?? layers[i].texture) : nil
                 // footprint 只用于**链中第一个跑的特效**:其 input 是完整场景 FBO,由 run 的 composelayer copy
                 // pass 转成层 [0,1] 空间(lwe 首 copy pass);之后 current 已是层空间输出 → footprint=nil(后续特效
                 // 在层 FBO 内全屏跑,对齐 lwe effect 各 pass)。
-                let runOut = we.run(effect: eff.weName, input: current,
+                let runOut = we.run(effect: eff.shaderKey, input: current,
                                     pkgParams: eff.weParams as [String: Any],
                                     combos: eff.weCombos as [String: Any],
-                                    auxTextures: auxTextures,
-                                    auxResolutions: auxResolutions,
-                                    texFlags: flagsMap,
+                                    passTextures: bindings,
                                     paramsPerPass: eff.weParamsPerPass.map { $0 as [String: Any] },
                                     time: currentTime, cursor: cursorUV,
                                     parallaxCursor: parallaxCursorUV,
@@ -6619,7 +6631,7 @@ final class SceneRenderEngine {
                     flags["g_Texture\(slot)"] = lutFlags
                     if let r = lut.auxRes[slot] { auxRes["g_Texture\(slot)Resolution"] = r }
                 }
-                if let out = we.run(effect: eff.weName, input: current,
+                if let out = we.run(effect: eff.shaderKey, input: current,
                                     pkgParams: p, combos: eff.weCombos as [String: Any],
                                     auxTextures: aux, auxResolutions: auxRes, texFlags: flags,
                                     paramsPerPass: [p],   // 单 pass:逐 pass 参数 = 覆写后的合并版
@@ -6634,9 +6646,10 @@ final class SceneRenderEngine {
                 }
                 continue
             }
-            if let out = we.run(effect: eff.weName, input: current,
+            if let out = we.run(effect: eff.shaderKey, input: current,
                                 pkgParams: eff.weParams as [String: Any],
                                 combos: eff.weCombos as [String: Any],
+                                passTextures: postBindings(postIdx),
                                 paramsPerPass: eff.weParamsPerPass.map { $0 as [String: Any] },
                                 time: currentTime, cursor: cursorUV,
                                 parallaxCursor: parallaxCursorUV,
@@ -7473,6 +7486,10 @@ final class SceneRenderEngine {
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3); enc.endEncoding()
             }
             cmd.commit(); cmd.waitUntilCompleted()
+            guard cmd.status == .completed else {
+                Log.write("Warm render failed at frame \(i): \(String(describing: cmd.error))")
+                return false
+            }
             if dumpEvery > 0, i % dumpEvery == 0 { dumpPNG(i) }
             if _ft {
                 let _gMs = (CFAbsoluteTimeGetCurrent() - _tE) * 1000

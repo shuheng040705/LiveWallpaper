@@ -1,23 +1,19 @@
 #!/usr/bin/env python3
 """
-全库特效覆盖扫描器 —— 不渲染、不截图,纯静态查出「pkg 引用了但引擎渲不出」的特效缺口。
+全库特效静态扫描器，检查预转译清单的覆盖范围。运行时补译和 Metal 绘制请用 we_runtime_check.py 验证。
 
-动机:历史上几乎每个渲染缺口(auto_sway 兽耳 / fog 泛白 / audio_base 音频条 / rounded_mask 圆盘 …)
-都是同一类:pkg 引用了某 workshop/pkg-local 特效,但 manifest 里没有它、或它实际用到的 combo 变体没成功
-转译(转译工具静默部分成功)。这类问题 100% 能静态检测——本工具把它们直接列出来,免得每次靠肉眼看
-泛白截图再逆向排查。
+可用 WE_WORKSHOP 指定包含各壁纸目录的库路径，默认扫描 Steam 创意工坊目录。
 
 用法:
   python3 tools/we_coverage_scan.py            # 全库扫描,按缺口数排序列出有问题的壁纸
   python3 tools/we_coverage_scan.py <id>       # 只扫某张壁纸,逐特效列 T1/T2 缺口
   python3 tools/we_coverage_scan.py --summary  # 只打全库汇总(哪些特效缺、被多少壁纸引用)
 
-输出两档(**与引擎运行期解析逐项对齐**,见下方「对齐引擎」注释):
-  T1 (硬缺口) 特效 key 在 manifest 完全找不到(含 basename 兜底,= 引擎 isEffectTranspiled/resolvedKey)
-             → 引擎 we.has 门控跳过、必定不渲染。
+静态扫描分两档:
+  T1 (清单缺口) 特效 key 在 manifest 完全找不到(含 basename 兜底,= 引擎 isEffectTranspiled/resolvedKey)
+             → 包内有源码时，加载场景可触发运行时转译。
   T2 (combo缺口) 特效在(多变体),但该壁纸请求的某个 **非默认(≠0)combo key=value 没有任一变体提供**
-             (= 引擎 WEEffectChain.unsupportedCombos)→ 引擎 best/partial-match 退到默认/近似变体,该
-             渲染模式没被转译。
+             (= 引擎 WEEffectChain.unsupportedCombos)。实际渲染还可能使用运行时补译或近似变体。
 
 ⚠ **历史误报教训(2026-06-20 对齐重写)**:旧版本把大量「引擎实测 RAN 在跑」的特效报成缺口,反复吓到
    用户。三类误报真因,本版全部消除:
@@ -202,9 +198,9 @@ def gaps_for_pkg(eff_combos, manifest, bn_index):
             continue  # 引擎侧特殊处理,不走 manifest,非缺口
         rk = resolve_key(eff_key, manifest, bn_index)
         if rk is None:
-            # 引擎 isEffectTranspiled 同款:裸名(无 '/')= 内置共享特效名,引擎自带,不判缺口。
-            if "/" in eff_key:
-                t1.append(eff_key)
+            # A package can also define bare names. This is static coverage;
+            # we_runtime_check.py measures actual runtime recovery.
+            t1.append(eff_key)
             continue
         for uc in combos:
             for kv in unsupported_combos(eff_key, uc, manifest, bn_index):
@@ -233,12 +229,13 @@ def fmt_combos(kvs):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    workshop = os.environ.get("WE_WORKSHOP") or B.WORKSHOP
     manifest, bn_index = load_manifest()
     print(f"manifest: {len(manifest)} keys\n")
 
     if args:  # 单张壁纸
         pid = args[0]
-        pkg = os.path.join(B.WORKSHOP, pid, "scene.pkg")
+        pkg = os.path.join(workshop, pid, "scene.pkg")
         if not os.path.exists(pkg):
             print(f"找不到 {pkg}")
             return
@@ -247,19 +244,19 @@ def main():
         t1, t2 = gaps_for_pkg(ec, manifest, bn_index)
         print(f"== {pid} 「{title}」:引用 {len(ec)} 个特效(仅可见层/可见 effect)==")
         if not t1 and not t2:
-            print("✅ 无特效缺口(所有可见引用的特效+combo 都能渲,= 引擎实跑)")
+            print("✅ 静态扫描未发现预转译清单缺口")
         for k in sorted(t1):
-            print(f"  ❌ T1 硬缺:{k}  → manifest 完全没有,必定不渲染")
+            print(f"  ⚠️ T1 清单未覆盖 {k}，包内有源码时可尝试运行时补译")
         # T2 按特效聚合各缺失 key=value。
         by_eff = {}
         for k, kv in t2:
             by_eff.setdefault(k, []).append(kv)
         for k in sorted(by_eff):
-            print(f"  ⚠️ T2 combo缺:{k}  缺变体={fmt_combos(sorted(by_eff[k]))}  → 无任一变体提供,回退默认变体(渲染模式未转译)")
+            print(f"  ⚠️ T2 combo缺:{k}  缺变体={fmt_combos(sorted(by_eff[k]))}  → 运行时可尝试补译或回退")
         return
 
     # 全库
-    pkgs = sorted(glob.glob(os.path.join(B.WORKSHOP, "*", "scene.pkg")))
+    pkgs = sorted(glob.glob(os.path.join(workshop, "*", "scene.pkg")))
     rows, t1_ref, t2_ref = [], {}, {}
     for pkg in pkgs:
         ec = scan_one_pkg(pkg)
@@ -272,9 +269,9 @@ def main():
         for k, _ in t2:
             t2_ref[k] = t2_ref.get(k, 0) + 1
 
-    print(f"扫描 {len(pkgs)} 张壁纸,{len(rows)} 张有特效缺口\n")
+    print(f"扫描 {len(pkgs)} 张壁纸,{len(rows)} 张有预转译清单缺口，实际绘制请用 we_runtime_check.py 检查\n")
     print("=== 全库汇总:被引用但缺失的特效 ===")
-    print("-- T1 硬缺(特效根本不在 manifest)--")
+    print("-- T1 清单缺口(特效根本不在 manifest)--")
     for k, n in sorted(t1_ref.items(), key=lambda x: -x[1]):
         print(f"  {n:3d} 张引用  {k}")
     if not t1_ref:

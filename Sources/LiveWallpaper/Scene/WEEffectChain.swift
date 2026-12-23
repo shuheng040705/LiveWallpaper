@@ -52,12 +52,14 @@ final class WEEffectChain {
         // (fbos[].unique;true = 累积缓冲,引擎不逐帧 clear)。fluidsimulation 速度/压力场需 rg1616f/r16f 浮点
         // 精度(8-bit 量化出色带);motionblur 累积缓冲 unique(逐帧重建会丢累积)。绝大多数 pass 二者皆 nil(现状)。
         let targetFormat: String?
+        let materialTextures: [String?]?
+        let passCombos: [String: String]?
         let targetUnique: Bool?
         // 自定义解码:命令 pass 缺 shader/uniformMeta/bind,用 decodeIfPresent + 默认值容错,
         // 否则 JSONDecoder 对整个 manifest 抛错 → 所有特效全丢(连 bloom/filmgrain 都没了)。
         // 命令 pass 解出后无 vert/frag,run() 的 `guard let vstage=p.vert...` 会安全跳过。
         enum CodingKeys: String, CodingKey {
-            case shader, target, bind, uniformMeta, vert, frag, targetScale, command, copy, source, targetFormat, targetUnique
+            case shader, target, bind, uniformMeta, vert, frag, targetScale, command, copy, source, targetFormat, targetUnique, materialTextures, passCombos
         }
         init(from d: Decoder) throws {
             let c = try d.container(keyedBy: CodingKeys.self)
@@ -72,11 +74,25 @@ final class WEEffectChain {
             copy        = try c.decodeIfPresent(Bool.self, forKey: .copy)
             source      = try c.decodeIfPresent(String.self, forKey: .source)
             targetFormat = try c.decodeIfPresent(String.self, forKey: .targetFormat)
+            passCombos = try c.decodeIfPresent([String: String].self, forKey: .passCombos)
+            materialTextures = try c.decodeIfPresent([String?].self, forKey: .materialTextures)
             targetUnique = try c.decodeIfPresent(Bool.self, forKey: .targetUnique)
         }
     }
     struct Variant: Codable { let combos: [String: String]; let passes: [PassDef] }
     struct EffectDef: Codable { let variants: [Variant] }
+
+    struct TextureBindings {
+        var textures: [String: MTLTexture] = [:]
+        var resolutions: [String: SIMD4<Float>] = [:]
+        var flags: [String: TexFlags] = [:]
+
+        mutating func bind(_ name: String, texture: MTLTexture, flags: TexFlags? = nil, resolution: SIMD4<Float>? = nil) {
+            textures[name] = texture
+            self.flags[name] = flags
+            resolutions[name + "Resolution"] = resolution
+        }
+    }
 
     private let device: MTLDevice
     // material-key 查找大小写不敏感开关(缓存避免热路径每帧查 env)。修「bloom 过曝整人」类 bug:
@@ -88,7 +104,7 @@ final class WEEffectChain {
     private let samplerRepeat: MTLSamplerState    // repeat + linear:WE 默认 wrap(无 ClampUVs flag);平铺噪声等
     private let samplerNearest: MTLSamplerState        // clamp  + nearest(NoInterpolation + ClampUVs)
     private let samplerRepeatNearest: MTLSamplerState  // repeat + nearest(NoInterpolation,无 ClampUVs)
-    private let manifest: [String: EffectDef]
+    private var manifest: [String: EffectDef]
     /// basename(最后一段) → manifest 实际 key。用于 workshop 副本特效回退:WE 上传时把特效复制到
     /// `workshop/<id>/…/<name>` 路径,manifest 里同名特效的 key 各带不同 workshop 前缀(甚至双层嵌套,
     /// 如 audio_bars 的 `workshop/3299008209/workshop/2084198056/Simple_Audio_Bars`)。同 basename = 同一
@@ -388,6 +404,24 @@ final class WEEffectChain {
         return out
     }
 
+    static let bundled: (url: URL, effects: [String: EffectDef])? = {
+        // manifest:优先 app bundle,回退到开发目录 tools/generated。
+        // 诊断钩子 WP_MANIFEST_DIR=<dir>:强制从指定目录读 WEEffects.json + we_effects/(隔离 worktree 验证,
+        // 绕过 Bundle.main 落到 /Applications 的部署版)。未设=正常行为。
+        let envDir = WPEnv.vars["WP_MANIFEST_DIR"]
+        let candidates = [
+            envDir.map { URL(fileURLWithPath: $0).appendingPathComponent("WEEffects.json") },
+            Bundle.main.resourceURL?.appendingPathComponent("WEEffects.json"),   // bundle: 与 we_effects/ 同级
+            URL(fileURLWithPath: NSString(string: "~/Developer/LiveWallpaper/tools/generated/WEEffects.json").expandingTildeInPath)
+        ].compactMap { $0 }
+        guard let mfURL = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
+              let data = try? Data(contentsOf: mfURL),
+              let m = try? JSONDecoder().decode([String: EffectDef].self, from: data) else {
+            Log.write("WEEffectChain: manifest 未找到/解析失败"); return nil
+        }
+        return (mfURL, m)
+    }()
+
     init?(device: MTLDevice) {
         self.device = device
         // 4 个采样器:{clamp,repeat} × {linear,nearest},由纹理真实 flags 选(见 samplerFor）。
@@ -413,20 +447,7 @@ final class WEEffectChain {
         wt.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &wpx, bytesPerRow: 4)
         self.whiteTex = wt
 
-        // manifest:优先 app bundle,回退到开发目录 tools/generated。
-        // 诊断钩子 WP_MANIFEST_DIR=<dir>:强制从指定目录读 WEEffects.json + we_effects/(隔离 worktree 验证,
-        // 绕过 Bundle.main 落到 /Applications 的部署版)。未设=正常行为。
-        let envDir = WPEnv.vars["WP_MANIFEST_DIR"]
-        let candidates = [
-            envDir.map { URL(fileURLWithPath: $0).appendingPathComponent("WEEffects.json") },
-            Bundle.main.resourceURL?.appendingPathComponent("WEEffects.json"),   // bundle: 与 we_effects/ 同级
-            URL(fileURLWithPath: NSString(string: "~/Developer/LiveWallpaper/tools/generated/WEEffects.json").expandingTildeInPath)
-        ].compactMap { $0 }
-        guard let mfURL = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
-              let data = try? Data(contentsOf: mfURL),
-              let m = try? JSONDecoder().decode([String: EffectDef].self, from: data) else {
-            Log.write("WEEffectChain: manifest 未找到/解析失败"); return nil
-        }
+        guard let (mfURL, m) = Self.bundled else { return nil }
         self.manifest = m
         // basename → combo 覆盖最全的 key(排除 material/)。同 basename 多个 workshop 副本(WE 复制),
         // 各自转译的变体集不同(某 Simple_Audio_Bars 副本含 TRANSPARENCY=4 变体、另一个全空)。选**变体里
@@ -451,6 +472,62 @@ final class WEEffectChain {
         // bundle 布局:WEEffects.json 与 we_effects/ 同级 or 内部?生成时 .metal 在 we_effects/ 子目录,
         // json 在 generated/ 根。开发路径:
         Log.write("WEEffectChain: loaded \(m.count) effects from \(mfURL.path)")
+    }
+
+    /// Compile on the scene loading thread before the parser admits a solid
+    /// layer. Only complete pipelines are installed, including on disk cache hits.
+    func prepareRuntime(_ passes: [PassDef], sources: [String: String], into overlay: inout RuntimeEffects) -> Bool {
+        guard (1...32).contains(passes.count), passes.contains(where: { $0.frag != nil }) else { return false }
+        for pass in passes {
+            guard (1...1024).contains(pass.targetScale ?? 1),
+                  pass.bind.allSatisfy({ (0..<16).contains($0.index) }) else { return false }
+            if let cmd = pass.command {
+                guard ["copy", "swap"].contains(cmd) else { return false }
+                continue
+            }
+            guard let vert = pass.vert, let frag = pass.frag else { return false }
+            for stage in [vert, frag] {
+                guard stage.ubuf == 0, stage.entry == "main0", let code = sources[stage.metal],
+                      stage.samplers.allSatisfy({ (0..<16).contains($0.texIndex) && (0..<16).contains($0.sampIndex) }),
+                      stage.uniforms.allSatisfy(Self.validRuntimeUniform) else { return false }
+                if libCache[stage.metal] == nil {
+                    do { libCache[stage.metal] = try device.makeLibrary(source: code, options: nil) }
+                    catch { Log.write("RuntimeFX: Metal compilation failed \(error)"); return false }
+                }
+            }
+            let format: MTLPixelFormat = pass.target == nil ? .bgra8Unorm : Self.pixelFormat(for: pass.targetFormat)
+            guard pipeline(pass, colorFormat: format) != nil else { return false }
+        }
+        overlay.libraries = libCache
+        overlay.pipelines = pipeCache
+        return true
+    }
+
+    static func validRuntimeUniform(_ u: UniformVar) -> Bool {
+        guard (0...65472).contains(u.offset), u.offset % 4 == 0 else { return false }
+        guard let count = u.array else { return true }
+        let stride = u.arrayStride ?? 16
+        return (1...4096).contains(count) && (16...256).contains(stride) && stride % 16 == 0
+            && u.offset + stride * count <= 65536
+    }
+
+    private(set) var runtimeDraws = Set<String>()
+    private var hasRuntimeEffects = false
+    func installRuntime(_ overlay: RuntimeEffects) {
+        runtimeDraws.removeAll()
+        if hasRuntimeEffects {
+            manifest = Self.bundled?.effects ?? [:]
+            libCache = libCache.filter { !$0.key.hasPrefix("runtime-") }
+            pipeCache = pipeCache.filter { !$0.key.hasPrefix("runtime-") }
+            pipeFailed = pipeFailed.filter { !$0.hasPrefix("runtime-") }
+        }
+        hasRuntimeEffects = !overlay.entries.isEmpty
+        guard hasRuntimeEffects else { return }
+        libCache.merge(overlay.libraries) { _, new in new }
+        pipeCache.merge(overlay.pipelines) { _, new in new }
+        for (request, entry) in overlay.entries {
+            manifest[entry.key] = EffectDef(variants: [Variant(combos: request.combos, passes: entry.passes)])
+        }
     }
 
     var availableEffects: Set<String> { Set(manifest.keys) }
@@ -1069,7 +1146,7 @@ final class WEEffectChain {
     /// 选与场景 combos 最匹配的变体(精确匹配优先,否则 base)。
     static func selectVariant(_ def: EffectDef, combos: [String: Any]) -> Variant? {
         let want = combos.mapValues { v -> String in
-            if let n = v as? NSNumber { return n.intValue == Int(n.doubleValue) ? "\(n.intValue)" : "\(n.floatValue)" }
+            if let n = v as? NSNumber { return n.intValue == Int(exactly: n.doubleValue) ? "\(n.intValue)" : "\(n.floatValue)" }
             return "\(v)"
         }
         // A shader compiled for normal blending replaces the image with its processed
@@ -1127,7 +1204,7 @@ final class WEEffectChain {
     func unsupportedCombos(_ effect: String, combos: [String: Any]) -> [String] {
         guard !combos.isEmpty, let key = comboAwareKey(effect, combos: combos), let def = manifest[key], def.variants.count > 1 else { return [] }
         let want = combos.mapValues { v -> String in
-            if let n = v as? NSNumber { return n.intValue == Int(n.doubleValue) ? "\(n.intValue)" : "\(n.floatValue)" }
+            if let n = v as? NSNumber { return n.intValue == Int(exactly: n.doubleValue) ? "\(n.intValue)" : "\(n.floatValue)" }
             return "\(v)"
         }
         var gaps: [String] = []
@@ -1146,7 +1223,7 @@ final class WEEffectChain {
         var out: [String: Int] = [:]
         for (k, v) in combos {
             if let n = v as? NSNumber { out[k] = n.intValue }
-            else if let s = v as? String, let i = Int(s) ?? Float(s).map({ Int($0) }) { out[k] = i }
+            else if let s = v as? String, let i = Int(s) ?? Double(s).flatMap({ Int(exactly: $0.rounded(.towardZero)) }) { out[k] = i }
         }
         return out
     }
@@ -1185,6 +1262,7 @@ final class WEEffectChain {
              auxResolutions: [String: SIMD4<Float>] = [:],
              maskTexture: MTLTexture? = nil,
              texFlags: [String: TexFlags] = [:],
+             passTextures: [TextureBindings] = [],
              paramsPerPass: [[String: Any]] = [], time: Float,
              cursor: SIMD2<Float> = SIMD2(0.5, 0.5),
              parallaxCursor: SIMD2<Float>? = nil,
@@ -1242,7 +1320,7 @@ final class WEEffectChain {
         }
         let w = input.width, h = input.height
         // 审计修复 #2:把本次 run 的 combos 归一成整数,供 bind.conditions 判定(在 pass 循环外算一次)。
-        let comboInts = Self.comboInts(combos)
+        let effectCombos = Self.comboInts(combos)
         // 审计修复 #3:同名 FBO 在「一次 run 内」必须用**一致**的尺寸键,否则跨帧反馈(乒乓/swap)断链。
         // 此前预填与 renderTarget 各自按所在 pass 的 targetScale 重算 "name@WxH":若同名 FBO 在不同 scale
         // 的 pass 间出现(或预填用 A 的 scale、渲染用 B 的 scale),会取到不同的纹理块,反馈数据丢失。
@@ -1311,6 +1389,7 @@ final class WEEffectChain {
             if let t = rtPool[rtKey(tname, sz, fmtFor(tname))] { named[tname] = t }
         }
         var lastOut: MTLTexture = input
+        var encodedPasses = 0
         var unnamedOutSeq = 0   // ⚡复用池:同一 run 内多个「无名最终输出」pass 各取独立池槽(乒乓不互相覆盖)
 
         for (pi, p) in def.passes.enumerated() {
@@ -1392,8 +1471,24 @@ final class WEEffectChain {
 
             // 该 pass 的主输入(g_Texture0 绑定的纹理)。分辨率 uniform(g_TexelSize/g_Texture0Resolution)
             // 必须反映**实际绑定的**纹理尺寸,而非恒定的输入尺寸 —— blur 采样 1/4 图,步长才对。
-            let primaryName = p.bind.first(where: { $0.index == 0 })?.name ?? "previous"
+            // Legacy effects have one shared binding set. Runtime passes always
+            // get a dedicated set, even when a particular pass has no textures.
+            let bindings = passTextures.indices.contains(pi) ? passTextures[pi] : passTextures.first
+            let textures = bindings?.textures ?? auxTextures
+            let flagsByName = bindings?.flags ?? texFlags
+            var resolutions = bindings?.resolutions ?? auxResolutions
+            let comboInts = p.passCombos.map { effectCombos.merging(Self.comboInts($0)) { _, pass in pass } } ?? effectCombos
+            let primaryName = p.bind.first(where: {
+                $0.index == 0 && (p.passCombos == nil || Self.conditionsMet($0.conditions, comboInts: comboInts))
+            })?.name ?? "previous"
             let primary = named[primaryName] ?? input
+            if p.passCombos != nil {
+                for bind in p.bind where Self.conditionsMet(bind.conditions, comboInts: comboInts) {
+                    if let t = named[bind.name] {
+                        resolutions["g_Texture\(bind.index)Resolution"] = SIMD4(Float(t.width), Float(t.height), Float(t.width), Float(t.height))
+                    }
+                }
+            }
             let resW = primary.width, resH = primary.height
 
             // 逐 pass 参数优先(bloom 各 pass strength 可不同);否则合并版。
@@ -1402,11 +1497,11 @@ final class WEEffectChain {
             var vu = buildUniforms(vstage, meta: p.uniformMeta, pkgParams: params, time: time,
                                    cursor: cursor, parallaxCursor: effectiveParallaxCursor,
                                    texW: resW, texH: resH, sceneW: sceneW, sceneH: sceneH,
-                                   audio: audio, auxResolutions: auxResolutions, pointerXform: pointerXform)
+                                   audio: audio, auxResolutions: resolutions, pointerXform: pointerXform)
             var fu = buildUniforms(fstage, meta: p.uniformMeta, pkgParams: params, time: time,
                                    cursor: cursor, parallaxCursor: effectiveParallaxCursor,
                                    texW: resW, texH: resH, sceneW: sceneW, sceneH: sceneH,
-                                   audio: audio, auxResolutions: auxResolutions, pointerXform: pointerXform)
+                                   audio: audio, auxResolutions: resolutions, pointerXform: pointerXform)
             // 大 UBO 走 MTLBuffer:setVertex/FragmentBytes 适合小块常量数据,实测本机对 ~3.6KB 的 UBO 上传会丢数据
             //   (audio_base 的 g_AudioSpectrum16/32/64 Left/Right 全段 → frag UBO 3664 字节,用 setFragmentBytes 后
             //    shader 读到的频谱恒 0、音频线完全不动;改 makeBuffer+setBuffer 后正常响应)。audioline(2112 字节)
@@ -1424,11 +1519,14 @@ final class WEEffectChain {
 
             // 输入纹理:g_Texture0 = 主输入;g_TextureN(N>0)= 命名 bind(如 apply 的 g_Texture2=previous)
             // 或 auxTextures(mask 等);缺省 util 默认贴图,再缺省退白(效果全开)。
-            for s in fstage.samplers {
+            func bindSampler(_ s: SamplerVar, vertex: Bool) {
                 let tex: MTLTexture
                 var flags: TexFlags? = nil    // 真实 WE 纹理 flags → samplerFor 选采样器;nil = clamp+linear(保守)
                 let isMaskSampler = (p.uniformMeta[s.name]?.combo == "MASK")
-                if s.name == "g_Texture0" { tex = primary; flags = texFlags[s.name] }
+                if s.name == "g_Texture0" {
+                    tex = primary
+                    flags = (p.passCombos == nil || primaryName == "previous") ? flagsByName[s.name] : nil
+                }
                 // 审计修复 #2:绑定命名 FBO 前先校验该 bind 的 conditions(如 fluidsimulation 的
                 // {'index':2,'conditions':[{'LIGHTING':1}]} / {'index':4,'conditions':[{'RENDERING':3}]})。
                 // 仅当当前 combo 满足 conditions 才绑该块;否则跳过此 bind,让槽落到后续兜底(util/白)分支
@@ -1437,8 +1535,8 @@ final class WEEffectChain {
                         && Self.conditionsMet($0.conditions, comboInts: comboInts) }),
                         let t = named[b.name] { tex = t }
                     // 命名 FBO / previous:引擎渲出的全屏纹理,UV∈[0,1],flags 保持 nil(clamp+linear)。
-                else if isMaskSampler, let mask = maskTexture { tex = mask; flags = texFlags[s.name] }   // opacitymask → 据 manifest 定位的 MASK 槽
-                else if let aux = auxTextures[s.name] { tex = aux; flags = texFlags[s.name] }
+                else if isMaskSampler, let mask = maskTexture { tex = mask; flags = flagsByName[s.name] }   // opacitymask → 据 manifest 定位的 MASK 槽
+                else if let aux = textures[s.name] { tex = aux; flags = flagsByName[s.name] }
                 else if let def = p.uniformMeta[s.name]?.default?.value as? String, def.hasPrefix("_rt_"), let fb = frameBuffer {
                     // WE 渲染目标(如 frame_builder 的 g_Texture3 = backgroundTexture 默认 _rt_FullFrameBuffer
                     // = 整帧合成缓冲)。喂引擎合成好的「该层之下场景」底图(屏幕UV采样),否则退白 → 边框外全白。
@@ -1472,14 +1570,29 @@ final class WEEffectChain {
                     flags = u.flags
                 }
                 else { tex = whiteTex }           // 兜底(缺省 mask)→ 白(效果全开)
-                enc.setFragmentTexture(tex, index: s.texIndex)
-                enc.setFragmentSamplerState(samplerFor(flags), index: s.sampIndex)
+                if vertex {
+                    enc.setVertexTexture(tex, index: s.texIndex)
+                    enc.setVertexSamplerState(samplerFor(flags), index: s.sampIndex)
+                } else {
+                    enc.setFragmentTexture(tex, index: s.texIndex)
+                    enc.setFragmentSamplerState(samplerFor(flags), index: s.sampIndex)
+                }
             }
+            if p.passCombos != nil {
+                for s in vstage.samplers { bindSampler(s, vertex: true) }
+            }
+            for s in fstage.samplers { bindSampler(s, vertex: false) }
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             enc.endEncoding()
 
             if let target = p.target { named[target] = out }   // 命名 FBO 供后续 pass bind;"previous" 恒=输入图
+            encodedPasses += 1
             lastOut = out
+        }
+        if hasRuntimeEffects, key.hasPrefix("@runtime/"), !runtimeDraws.contains(key) {
+            guard encodedPasses == def.passes.filter({ $0.command == nil }).count else { return nil }
+            runtimeDraws.insert(key)
+            Log.write("RuntimeFX: drew \(key) passes=\(encodedPasses)")
         }
         return lastOut
     }

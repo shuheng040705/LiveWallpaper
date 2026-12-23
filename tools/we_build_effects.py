@@ -37,7 +37,7 @@ def _discover_used_effects():
     return sorted(d for d in os.listdir(effects_dir)
                   if os.path.isdir(os.path.join(effects_dir, d)) and d != "_empty")
 
-USED = _discover_used_effects()
+USED = [] if os.environ.get("LW_SHADER_WORKER") else _discover_used_effects()
 
 import re
 
@@ -101,11 +101,26 @@ def extract_uniform_meta(src):
                       "combo": j.get("combo")}
     return meta
 
+def _run_compiler(args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=5 if T.virtual_files is not None else None)
+
+
 def reflect(spv):
-    r = subprocess.run(["spirv-cross", spv, "--reflect"], capture_output=True, text=True)
+    r = _run_compiler(["spirv-cross", spv, "--reflect"])
     if r.returncode != 0:
         raise RuntimeError("spirv-cross --reflect: " + (r.stderr or r.stdout)[-600:])
     j = json.loads(r.stdout)
+    if T.virtual_files is not None:
+        # The scene encoder binds read-only 2D textures and one uniform block.
+        # Reject layouts it cannot satisfy instead of issuing an invalid GPU draw.
+        if any(j.get(k) for k in ("ssbos", "images", "push_constants", "subpass_inputs",
+                                  "separate_images", "separate_samplers")):
+            raise ValueError("unsupported shader resources")
+        if any(t.get("type") != "sampler2D" or t.get("array") for t in j.get("textures", [])):
+            raise ValueError("unsupported texture type")
+        for block in j.get("ubos", []):
+            if block["name"] != "_Globals" or block["block_size"] > 65536:
+                raise ValueError("unsupported uniform block")
     uniforms = []
     for t in j.get("types", {}).values():
         if t.get("name") == "_Globals":
@@ -140,20 +155,24 @@ def transpile_stage(eff_shaders_dir, shader_base, stage, combos, vary_locs, link
     bound_slots:本 pass 占用的贴图槽索引,供 sampler combo/require 联动(item 5)。
     extra_search_dirs:额外的 include 搜索目录(共享 shader 回退时带上 effect 本地目录)。"""
     path = os.path.join(eff_shaders_dir, shader_base + "." + stage)
-    if not os.path.exists(path):
+    if not T.exists(path):
         return None
     glsl = T.preprocess(path, stage, combos, vary_locs,
                         search_dirs=[eff_shaders_dir] + list(extra_search_dirs or []),
                         link_src=link_src, bound_slots=bound_slots)
+    if T.virtual_files is not None:
+        # All includes must already have been resolved from the virtual tree.
+        if len(glsl) > 2_000_000 or re.search(r"#\s*(?:include|extension\s+GL_GOOGLE_include_directive)", glsl):
+            raise ValueError("oversized source or unresolved include directive")
     g = tempfile.NamedTemporaryFile("w", suffix="." + stage, delete=False)
     spv = g.name + ".spv"
     try:
         with g:
             g.write(glsl)
-        r = subprocess.run(["glslangValidator", "-V", "-S", stage, g.name, "-o", spv], capture_output=True, text=True)
+        r = _run_compiler(["glslangValidator", "-V", "-S", stage, g.name, "-o", spv])
         if r.returncode != 0:
             raise RuntimeError(f"glslang {stage}: " + (r.stdout or r.stderr)[-600:])
-        r2 = subprocess.run(["spirv-cross", spv, "--msl", "--msl-version", "20000"], capture_output=True, text=True)
+        r2 = _run_compiler(["spirv-cross", spv, "--msl", "--msl-version", "20000"])
         if r2.returncode != 0:
             raise RuntimeError(f"spirv-cross {stage}: " + (r2.stderr or r2.stdout)[-600:])
         msl = T._fix_agx_oscilloscope(r2.stdout)
@@ -382,8 +401,8 @@ def resolve_pass_shader(p, shaders_dir, file_reader):
             if txt is None:
                 # effect 目录没有 → 回退到全局共享材质 $WE/<matrel>(util/effectcomposebackground 等)。
                 shared_mp = os.path.join(WE, matrel.replace("\\", "/"))
-                if os.path.exists(shared_mp):
-                    txt = open(shared_mp, encoding="utf-8", errors="ignore").read()
+                if T.exists(shared_mp):
+                    txt = T.read(shared_mp)
             if txt is not None:
                 mat = _parse_json_lenient(txt)
                 mps = (mat.get("passes") or [{}])[0]
@@ -395,14 +414,14 @@ def resolve_pass_shader(p, shaders_dir, file_reader):
     # shader 文件所在目录:优先 effect 本地 shaders_dir;若本地两个 stage 都没有、而共享 $WE/shaders 有 → 回退共享。
     shader_dir = shaders_dir
     if shader:
-        local_has = any(os.path.exists(os.path.join(shaders_dir, shader + ext)) for ext in (".vert", ".frag"))
+        local_has = any(T.exists(os.path.join(shaders_dir, shader + ext)) for ext in (".vert", ".frag"))
         if not local_has:
-            shared_has = any(os.path.exists(os.path.join(SHARED_SHADERS, shader + ext)) for ext in (".vert", ".frag"))
+            shared_has = any(T.exists(os.path.join(SHARED_SHADERS, shader + ext)) for ext in (".vert", ".frag"))
             if shared_has:
                 shader_dir = SHARED_SHADERS
     return shader, mat_combos, mat_textures, shader_dir
 
-def build_effect_passes(edef, combos, ckey, shaders_dir, file_reader, tex_reader=None, force_slots=None, slots_by_pass=None):
+def build_effect_passes(edef, combos, ckey, shaders_dir, file_reader, tex_reader=None, force_slots=None, slots_by_pass=None, emit=None, pass_overrides=None):
     """通用 pass 构建:builtin 与 workshop 共用。shaders_dir = .vert/.frag 所在目录;
     force_slots:额外视为「已绑贴图」的槽索引集合——effect.json/material 常不声明覆盖贴图槽(由 scene 绑,
     转译时不可见),但 sampler combo(如 texture_override 的 g_Texture1 ENABLE,绑了才采样)需据此派生,
@@ -453,8 +472,8 @@ def build_effect_passes(edef, combos, ckey, shaders_dir, file_reader, tex_reader
         search_dirs = [stage_dir, shaders_dir] if stage_dir != shaders_dir else [shaders_dir]
         vpath = os.path.join(stage_dir, base + ".vert")
         fpath = os.path.join(stage_dir, base + ".frag")
-        vraw = T.inline_includes(T.read(vpath), search_dirs=search_dirs) if os.path.exists(vpath) else ""
-        fraw = T.inline_includes(T.read(fpath), search_dirs=search_dirs) if os.path.exists(fpath) else ""
+        vraw = T.inline_includes(T.read(vpath), search_dirs=search_dirs) if T.exists(vpath) else ""
+        fraw = T.inline_includes(T.read(fpath), search_dirs=search_dirs) if T.exists(fpath) else ""
         # 变体 combos + material 自带 combos(如 blur_gaussian_y 的 VERTICAL=1)合并。
         # 关键:同一 shader 被多个 pass 用且各带不同 material combo(bloom 的 blur_x/blur_y
         # 共用 blur_gaussian 但 y 多 VERTICAL=1)时,MSL 不同 → 文件名必须含「合并后」combo,
@@ -468,6 +487,10 @@ def build_effect_passes(edef, combos, ckey, shaders_dir, file_reader, tex_reader
         pass_combos = dict(stage_defaults); pass_combos.update(combos); pass_combos.update(mat_combos)
         # item 3:TEX0FORMAT 由材质纹理格式派生,等同 CPass 在拷贝 pass.combos 后 insert_or_assign,
         # 故置于最高优先级覆盖(仅当 texture0 为 RG88/R8 时存在;后处理 effect 普遍为空 → 无影响)。
+        # Keep the legacy union for shared switches, but never let a later
+        # scene pass override an explicit switch on this one.
+        if pass_overrides and i < len(pass_overrides):
+            pass_combos.update(pass_overrides[i])
         pass_combos.update(tex0_combo)
         meta = {**extract_uniform_meta(vraw), **extract_uniform_meta(fraw)}  # uniform→{material,default}
         vsrc = T.strip_meta(vraw); fsrc = T.strip_meta(fraw)
@@ -478,6 +501,14 @@ def build_effect_passes(edef, combos, ckey, shaders_dir, file_reader, tex_reader
                     "uniformMeta": meta, "targetScale": scales.get(target, 1)}
         # R5:目标 FBO 的像素格式 + 跨帧持久(unique)。仅当 target 命名且非默认(format!="rgba8888"/
         # "rgba_backbuffer" 或 unique=True)时写入,保持现有 manifest 体积不变(绝大多数 pass 无此字段)。
+        if emit is not None:
+            textures = list(mat_textures or [])
+            for slot, ref in enumerate(p.get("textures") or []):
+                if ref:
+                    textures.extend([None] * (slot + 1 - len(textures)))
+                    textures[slot] = ref
+            pass_rec["materialTextures"] = textures
+            pass_rec["passCombos"] = {k: str(v) for k, v in pass_combos.items()}
         fm = fmeta.get(target)
         if fm:
             fmt = fm["format"]
@@ -503,8 +534,11 @@ def build_effect_passes(edef, combos, ckey, shaders_dir, file_reader, tex_reader
             sampler_combos = T.discover_sampler_combos(stage_source, pass_combos, bound_slots)
             pck = combo_key({**sampler_combos, **pass_combos})
             mfile = safe_mfile(f"{entry}__{pck}__{stage}.metal")
-            with open(os.path.join(MSL_DIR, mfile), "w") as f:
-                f.write(msl)
+            if emit is not None:
+                mfile = emit(msl)
+            else:
+                with open(os.path.join(MSL_DIR, mfile), "w") as f:
+                    f.write(msl)
             pass_rec[stage] = {"metal": mfile, "entry": "main0", "uniforms": uniforms,
                                "samplers": samplers, "ubuf": ubuf}
         passes_out.append(pass_rec)

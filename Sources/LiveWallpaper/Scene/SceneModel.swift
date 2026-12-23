@@ -224,6 +224,14 @@ enum LayerEffectKind: Int, CustomStringConvertible {
     }
 }
 
+/// Package effects may assign the same sampler to different images on different
+/// passes. The pretranslated path retains its single, shared set of bindings.
+struct EffectTextureSlot: Hashable {
+    let pass: Int
+    let index: Int
+    var name: String { "g_Texture\(index)" }
+}
+
 /// 解析后的单个图层效果:类型 + 4 个打包参数(含义随类型,见 SceneRenderEngine 的 shader)。
 struct LayerEffect {
     var kind: LayerEffectKind
@@ -233,6 +241,9 @@ struct LayerEffect {
     var scriptName: String = ""
     var initiallyHidden = false
     var weName: String = ""
+    // Preserve the original name for scripts, diagnostics and feature gates.
+    var runtimeKey: String?
+    var shaderKey: String { runtimeKey ?? weName }
     // scene.json `effects[]` 中的原始下标。parseEffects 会过滤不可见/未知特效，不能再用过滤后的
     // 数组下标去关联共享脚本宿主；保留原始下标后，NSL 宿主算出的 constantshadervalues 回灌
     // 能精确命中同一个 effect/pass/key。
@@ -252,7 +263,13 @@ struct LayerEffect {
     // 引用可能是 pkg-local(masks/.../effects/...,解析为 materials/<ref>.tex)或 WE 内置(同名在 assets)。
     // 注:shake/waterflow 的 g_Texture1 是 flowmask(非 opacitymask),其 "*_mask" 命名的槽其实是
     //     流向贴图;按 slot 字面绑定即正确(localization 来自流向偏离中性灰,而非 MASK combo)。
-    var weAux: [Int: String] = [:]
+    var textureRefs: [EffectTextureSlot: String] = [:]
+    var texturePassCount = 1
+    var weAux: [Int: String] {
+        var result: [Int: String] = [:]
+        for (slot, ref) in textureRefs where slot.pass == 0 { result[slot.index] = ref }
+        return result
+    }
     // 属性关键帧动画(material-key → 动画):constantshadervalues 里 `{animation:{...},value:..}` 的项。
     // weAnim 保留合并视图;真正求值用 weAnimPerPass,避免多 pass 同名参数被最后一个动画错误覆盖。
     var weAnim: [String: WEKeyframeAnimation] = [:]
@@ -813,6 +830,7 @@ struct ScriptTargets {
 
 /// 解析后的场景文档:画布尺寸 + 背景色 + 图层列表(按绘制顺序,后画的在上)。
 struct SceneDocument {
+    var runtimeEffects = RuntimeEffects()
     /// 当前 build 的完整 scene 脚本对象树。属性脚本可能在解析阶段立即执行 init/update，
     /// 因而不能等到 SceneRenderEngine.load 才安装；TaskLocal 同时避免多屏并发解析串树。
     @TaskLocal private static var activeScriptLayerDefs: [WEScript.SceneLayerDefinition] = []
@@ -904,9 +922,12 @@ struct SceneDocument {
             let scene = source.json(for: "scene.json") ?? source.json(for: "scene/scene.json")
             let objects = scene?["objects"] as? [[String: Any]] ?? []
             let definitions = objects.compactMap(Self.scriptLayerDefinition)
-            return Self.$activeScriptLayerDefs.withValue(definitions) {
-                Self.buildScoped(from: source, item: item, timeStageConfig: timeStageConfig,
-                                 scriptUserProperties: parseOverrides)
+            let runtime = RuntimeEffects.resolve(objects: objects, source: source)
+            return RuntimeEffects.$current.withValue(runtime) {
+                Self.$activeScriptLayerDefs.withValue(definitions) {
+                    Self.buildScoped(from: source, item: item, timeStageConfig: timeStageConfig,
+                                     scriptUserProperties: parseOverrides)
+                }
             }
         }
     }
@@ -1693,7 +1714,7 @@ struct SceneDocument {
                 //   音频条产内容 → frameBufferInput,fisheye 修饰它,不受此排除影响(此处只在「只剩纯变换」时挡)。
                 if fl.contains("scroll") || fl.contains("fisheye") { return false }
                 let wn = Self.weEffectName(file)
-                return Self.isEffectTranspiled(wn)
+                return Self.isEffectTranspiled(wn) || RuntimeEffects.current.entries[RuntimeEffectRequest(e)] != nil
             }
             // 至少有一个可渲 effect(pulse 或已转译)即走 frameBufferInput;旁挂的未转译 effect 在
             // runLayerEffects(we.has 守卫)里逐个跳过——对齐 lwe 的逐 effect 取舍(CImage 不存在「全部 effect
@@ -2352,6 +2373,7 @@ struct SceneDocument {
             effectiveParallax: effectiveParallaxState
         )
         var doc = SceneDocument(canvasWidth: cw, canvasHeight: ch, clearColor: clear, layers: layers, emitters: emitters)
+        doc.runtimeEffects = RuntimeEffects.current
         doc.scriptLayerDefs = activeScriptLayerDefs
         doc.scriptUserProperties = scriptUserProperties
         doc.ambientColor = VecParse.f3(general["ambientcolor"], default: .zero)   // lwe 默认 vec3(0);读 pkg 真值,不硬编码
@@ -2437,7 +2459,7 @@ struct SceneDocument {
         //   (T2=combo 变体缺失/不精确匹配 由引擎侧 WEEffectChain 收集后合并,见 SceneRenderEngine.renderGaps。)
         var untranspiled: [String: String] = [:]   // weName → 示例图层名
         for l in layers where l.visible {
-            for e in l.effects where !e.weName.isEmpty && !Self.isEffectTranspiled(e.weName) {
+            for e in l.effects where !e.weName.isEmpty && e.runtimeKey == nil && !Self.isEffectTranspiled(e.weName) {
                 if untranspiled[e.weName] == nil { untranspiled[e.weName] = l.name }
             }
         }
@@ -2907,17 +2929,16 @@ struct SceneDocument {
             //     不绑则退白 → 乱位移。
             //   - flowmask 槽(shake/waterflow 的 g_Texture1)是流向场,按 slot 字面绑定即正确。
             // 引用可能是 pkg-local(masks/.../effects/...)或 WE 内置(同名在 assets),由引擎解析。
-            var weAux: [Int: String] = [:]
+            var textureRefs: [EffectTextureSlot: String] = [:]
             var maskPath: String? = nil   // opacitymask 贴图(pkg 内路径)
             // **opacitymask 槽按 manifest 的 g_Texture<N> combo=="MASK" 判定(转译已捕获),不靠贴图名**。
             //   旧逻辑靠名含 "mask" → 漏掉叫「影子」等的遮罩(opacity 效果)→ MASK combo 没设 → 大方框/不裁形状。
             // 缺陷 2:weName 是去前后缀相对路径,直查 weMaskSlots[weName] 对 workshop 副本(带前缀完整 key)
             //   会 miss → 走 basename 回退(同名=同副本 shader 同 → mask slot 声明一致)。
-            let maskSlots = Self.weMaskSlotsFor(weName)
-            // 缺陷 1(slot-occupancy):某 slot 在 manifest 声明了任意 combo(MASK/OPACITYMASK/…)→ scene pass
-            //   给该 slot 绑非空贴图时,镜像 lwe ShaderUnit.cpp:531-619 自动启用该 combo(textureSlotUsed→1)。
-            //   收集本 effect 实际被绑了非空贴图的 slot 的 combo 名,稍后据此置位 weCombos(不覆盖 pkg 显式 combo)。
-            let slotCombos = Self.weSlotCombosFor(weName)
+            let request = RuntimeEffectRequest(e)
+            let runtime = RuntimeEffects.current.entries[request]
+            let maskSlots = runtime == nil ? Self.weMaskSlotsFor(weName) : []
+            let slotCombos = runtime == nil ? Self.weSlotCombosFor(weName) : [:]
             var occupancyCombos = Set<String>()   // 据被占用 slot 派生的 combo 名
             // 辅助贴图(含 opacitymask)可绑在**任意一个 pass** 的 textures[] 上,不只首 pass。
             //   典型:blur 的 Fade 遮罩(blur_combine_mask)绑在第 4 个 pass(blur_combine,combo=MASK)的
@@ -2928,16 +2949,19 @@ struct SceneDocument {
             let env = WPEnv.vars
             let noSlotOcc = env["WP_NO_MASK_SLOT_OCCUPANCY"] != nil
             let noSourceResolve = env["WP_NO_MASK_SOURCE_RESOLVE"] != nil   // 缺陷 3 A/B 退回(resolveMask 不传 source)
-            for ps in passes {
+            for (pi, ps) in passes.enumerated() {
                 guard let texs = ps["textures"] as? [Any] else { continue }
+                if let runtime, !runtime.passes.indices.contains(pi) { continue }
                 for (idx, t) in texs.enumerated() where idx >= 1 {
                     guard let s = VecParse.unwrap(t) as? String, !s.isEmpty else { continue }
-                    if weAux[idx] == nil { weAux[idx] = s }
+                    let slot = EffectTextureSlot(pass: runtime == nil ? 0 : pi, index: idx)
+                    if textureRefs[slot] == nil { textureRefs[slot] = s }
                     // 缺陷 1:slot 被绑了非空贴图 → 启用该 slot manifest 声明的 combo(lwe slot-occupancy)。
-                    if !noSlotOcc, let combo = slotCombos[idx] { occupancyCombos.insert(combo) }
+                    let combo = runtime?.passes[pi].uniformMeta[slot.name]?.combo ?? slotCombos[idx]
+                    if !noSlotOcc, let combo { occupancyCombos.insert(combo) }
                     // 缺陷 3:传 source 让 resolveMask 走多级 fallback(否则只找 materials/<base>.tex → 遮罩静默丢)。
                     // maskSlots / occupancy(MASK)命中 MASK 槽,或贴图名含 mask(兜底)→ 视作遮罩贴图。
-                    let isMaskSlot = maskSlots.contains(idx) || (!noSlotOcc && slotCombos[idx] == "MASK")
+                    let isMaskSlot = maskSlots.contains(idx) || (combo == "MASK" && (runtime != nil || !noSlotOcc))
                     if maskPath == nil, isMaskSlot || s.lowercased().contains("mask") {
                         maskPath = Self.resolveMask(s, source: noSourceResolve ? nil : source)
                         // 缺陷 3 诊断:source-on(实际)vs source-off(旧)解析路径不同 → 旧路径会丢遮罩。
@@ -3009,11 +3033,7 @@ struct SceneDocument {
             // 3257043844 的 2B 碎片层)。并集后 selectVariant 命中 {COMPOSITE:N} 变体,投影正确合成回原图。
             // 注:每 pass 自身的 combo(如 gaussian_y 的 VERTICAL)已由各 pass 的 material 在 build 期烘进
             // 对应变体,并集里带上 VERTICAL 无害(material 逐 pass 覆盖,且 selectVariant 子集打分优先更具体的)。
-            var weCombos: [String: String] = [:]
-            for ps in passes {
-                guard let cb = ps["combos"] as? [String: Any] else { continue }
-                for (k, v) in cb { if let n = v as? NSNumber { weCombos[k] = "\(n.intValue)" } else { weCombos[k] = "\(v)" } }
-            }
+            var weCombos = request.combos
             let weSceneCombos = weCombos   // 场景显式 combo 快照(occupancy/MASK 隐式派生之前)→ 供 T2 缺口检测,避免误报
             let pkgMaskExplicit = weCombos["MASK"]   // pkg 显式 MASK combo(在 occupancy/缺陷5 置位**之前**取,缺陷5诊断用)
             // 缺陷 1:slot-occupancy 派生的 combo(被绑非空贴图的 slot 声明的 combo)置 1。
@@ -3038,10 +3058,19 @@ struct SceneDocument {
                         + "viaBasename=\(viaBasename) pkgMASK=\(pkgMaskExplicit ?? "nil") finalMASK=\(weCombos["MASK"] ?? "nil")")
                 }
             }
+            // Scene overrides win over material texture defaults. Auxiliary slots
+            // use the same texture loader and flags as pretranslated effects.
+            for (pi, pass) in (runtime?.passes ?? []).enumerated() {
+                for (idx, ref) in (pass.materialTextures ?? []).enumerated() where idx > 0 {
+                    let slot = EffectTextureSlot(pass: pi, index: idx)
+                    if let ref, !ref.isEmpty, textureRefs[slot] == nil { textureRefs[slot] = ref }
+                }
+            }
             var le = LayerEffect(kind: kind, p: p, maskPath: maskPath,
                                  weName: weName, weParams: weParams,
                                  weParamsPerPass: weParamsPerPass, weCombos: weCombos,
-                                 weAux: weAux)
+                                 textureRefs: textureRefs, texturePassCount: runtime?.passes.count ?? 1)
+            le.runtimeKey = runtime?.key
             le.scriptName = e["name"] as? String ?? weName
             le.initiallyHidden = hidden
             le.sceneEffectIndex = sceneEffectIndex
@@ -3367,7 +3396,9 @@ struct SceneDocument {
                 || file.contains("audio") || file.contains("bars") || file.contains("spectrum") || file.contains("visualiz")
             guard isAudio else { continue }
             hasAudioViz = true
-            if !Self.isEffectTranspiled(wn) { hasUnsupported = true }
+            if !Self.isEffectTranspiled(wn), RuntimeEffects.current.entries[RuntimeEffectRequest(e)] == nil {
+                hasUnsupported = true
+            }
         }
         if hasAudioViz { return hasUnsupported }   // 有音频可视化:全已转译→放行(条能渲);有未转译→跳(避免裸白块)
         return false   // 删除按对象名兜底丢层(对齐 lwe「不按名丢层」)
