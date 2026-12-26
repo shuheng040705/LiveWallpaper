@@ -18,8 +18,8 @@ final class SteamWorkshopBrowser: NSObject, ObservableObject, WKNavigationDelega
     private var requestedURL: URL?
     private var failedURL: URL?
     private var navigation: WKNavigation?
-    private var requestedLogout = false
     private var recoveryCompletions: [CheckedContinuation<Bool, Never>] = []
+    private var renewal: RenewalPage?
     private var recoveryTimeout: Task<Void, Never>?
     private var pendingOpen: URL?
     private var preloadingHome = false
@@ -43,10 +43,11 @@ final class SteamWorkshopBrowser: NSObject, ObservableObject, WKNavigationDelega
         webView.publisher(for: \.isLoading).removeDuplicates().assign(to: &$isLoading)
     }
 
-    /// Reuse the same page for background session renewal and the visible tab.
-    /// User navigation takes precedence, including during a background attempt.
+    /// Share the first workshop navigation. Once the tab is in use, keep
+    /// background checks separate so user navigation and form state survive.
     func loadForSessionRecovery() async -> Bool {
-        await withCheckedContinuation { continuation in
+        guard !SteamWebSession.shared.logoutPending, !SteamWebLoginWindowController.shared.isPresenting else { return true }
+        return await withCheckedContinuation { continuation in
             let alreadyRecovering = !recoveryCompletions.isEmpty
             recoveryCompletions.append(continuation)
             guard !alreadyRecovering else { return }
@@ -56,21 +57,69 @@ final class SteamWorkshopBrowser: NSObject, ObservableObject, WKNavigationDelega
                 self?.preloadTimedOut = true
                 self?.finishRecovery(false)
             }
-            if preloadTimedOut, webView.window == nil, let requestedURL {
-                open(requestedURL)
-                return
-            }
-            guard !webView.isLoading, pendingOpen == nil else { return }
+            guard pendingOpen == nil, !webView.isLoading || preloadTimedOut else { return }
             if !hasOpenedPage {
                 preloadingHome = true
                 goHome()
-            } else if let failedURL { open(failedURL) }
-            else if webView.window == nil { reload() }
-            else { finishRecovery(true) } // keep an already visible page and its form state
+            } else {
+                // Do not reload a visible form or replay the last URL (which
+                // may itself be a logout, an item action or a failed redirect).
+                renewal = RenewalPage { [weak self] loaded in self?.finishRecovery(loaded) }
+                renewal?.start()
+            }
         }
     }
 
+    /// Only ask the official community page to refresh its own cookies. No
+    /// subscription scripts, account data or navigation history are copied.
+    @MainActor
+    private final class RenewalPage: NSObject, WKNavigationDelegate {
+        private let page: WKWebView
+        private let finish: (Bool) -> Void
+
+        init(finish: @escaping (Bool) -> Void) {
+            self.finish = finish
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .default()
+            WebMediaCapturePolicy.install(into: config.userContentController)
+            page = WKWebView(frame: .zero, configuration: config)
+            super.init()
+            page.navigationDelegate = self
+        }
+
+        func start() {
+            page.load(URLRequest(url: SteamWorkshopBrowser.homeURL, cachePolicy: .reloadIgnoringLocalCacheData))
+        }
+
+        func stop() {
+            page.navigationDelegate = nil
+            page.stopLoading()
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            let allowed = action.request.url.map(SteamWebLoginWindowController.isAllowedLoginURL) == true
+            decisionHandler(allowed ? .allow : .cancel)
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
+               !(200..<400).contains(http.statusCode) {
+                decisionHandler(.cancel)
+                finish(false)
+            } else { decisionHandler(.allow) }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finish(true) }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finish(false) }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { finish(false) }
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { finish(false) }
+    }
+
     private func finishRecovery(_ loaded: Bool) {
+        renewal?.stop()
+        renewal = nil
         recoveryTimeout?.cancel()
         recoveryTimeout = nil
         let waiters = recoveryCompletions
@@ -118,6 +167,14 @@ final class SteamWorkshopBrowser: NSObject, ObservableObject, WKNavigationDelega
         return ["steamcommunity.com", "steampowered.com"].contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
+    static func isLogoutRequest(_ request: URLRequest) -> Bool {
+        guard let url = request.url, isSteamPage(url), request.httpMethod == "POST",
+              let host = url.host?.lowercased(),
+              ["steamcommunity.com", "store.steampowered.com", "login.steampowered.com"].contains(host)
+        else { return false }
+        return url.path.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/")) == "login/logout"
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let destination = action.request.url else { return decisionHandler(.cancel) }
@@ -137,9 +194,10 @@ final class SteamWorkshopBrowser: NSObject, ObservableObject, WKNavigationDelega
             }
             if action.targetFrame?.isMainFrame == true {
                 requestedURL = destination
-                if destination.host?.lowercased() == "steamcommunity.com",
-                   destination.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == "login/logout",
-                   action.request.httpMethod == "POST" { requestedLogout = true }
+                if Self.isLogoutRequest(action.request) {
+                    SteamWebSession.shared.logoutPending = true
+                    finishRecovery(true)
+                }
             }
             return decisionHandler(.allow)
         }
@@ -186,11 +244,10 @@ final class SteamWorkshopBrowser: NSObject, ObservableObject, WKNavigationDelega
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard navigation === self.navigation else { return }
-        let afterLogout = requestedLogout
+        let afterLogout = SteamWebSession.shared.logoutPending
         webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
             guard let self, navigation === self.navigation else { return }
             SteamWebSession.shared.updateFromWebsite(cookies: cookies, afterLogout: afterLogout)
-            if afterLogout { self.requestedLogout = false }
             self.preloadTimedOut = false
             self.finishRecovery(self.failedURL == nil)
         }
@@ -208,7 +265,7 @@ final class SteamWorkshopBrowser: NSObject, ObservableObject, WKNavigationDelega
         guard attempted === navigation else { return }
         let nsError = error as NSError
         if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
-        requestedLogout = false
+        SteamWebSession.shared.logoutPending = false
         let address = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL
         failedURL = address.flatMap { Self.isSteamPage($0) ? $0 : nil } ?? requestedURL ?? webView.url ?? Self.homeURL
         loadingError = nsError.localizedDescription
@@ -216,6 +273,7 @@ final class SteamWorkshopBrowser: NSObject, ObservableObject, WKNavigationDelega
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        SteamWebSession.shared.logoutPending = false
         navigation = nil
         SteamWorkshopSubscriptionBridge.shared.clearDetail()
         failedURL = webView.url ?? requestedURL ?? Self.homeURL

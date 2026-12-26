@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Network
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     struct PendingPreset {
@@ -44,6 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingPreset: PendingPreset?
     private lazy var downloadsWindow = DownloadsWindowController()
     private lazy var subscriptionsWindow = SubscriptionsWindowController()
+    private let networkMonitor = NWPathMonitor()
     private var cancellables = Set<AnyCancellable>()
     private var cancelAlertShowing = Set<String>()   // 正在弹取消询问的 job id(去重)
     private var uninstallingIDs = Set<String>()      // 防止菜单/卡片连点触发重复退订和删除
@@ -71,8 +73,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         WorkshopDownloader.shared.prewarm()   // 启动立即连接，与桌面/壁纸库加载并行，不等首次下载
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
             .receive(on: DispatchQueue.main)
-            .sink { _ in WorkshopDownloader.shared.prewarm() }
+            .sink { _ in
+                WorkshopDownloader.shared.prewarm()
+                Task { @MainActor in await SteamWebSession.shared.resumeAfterInterruption() }
+            }
             .store(in: &cancellables)
+        // Ignore the initial path (startup already checks the session) and
+        // duplicate online notifications. A reconnect can follow wake by seconds.
+        var wasOffline = false
+        networkMonitor.pathUpdateHandler = { path in
+            let online = path.status == .satisfied
+            if online && wasOffline {
+                Task { @MainActor in await SteamWebSession.shared.resumeAfterInterruption() }
+            }
+            wasOffline = !online
+        }
+        networkMonitor.start(queue: .main)
         desktop.start()
         let pm = PowerManager(desktop: desktop)
         pm.start()
@@ -88,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        networkMonitor.cancel()
         desktop.clear()
         folderWatcher?.stop()
         power?.stop()

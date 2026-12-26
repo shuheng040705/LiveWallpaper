@@ -28,7 +28,11 @@ final class SteamWebSession: NSObject, ObservableObject {
     private let fetchSessionID: (HTTPCookie) async -> HTTPCookie?
     private let loadWorkshop: (@MainActor () async -> Bool)?
     private var websiteRecovery: Task<Void, Never>?
-    private var checkedWebsiteRevision: Int?
+    private var retryTask: Task<Void, Never>?
+    private var retryIndex = 0
+    private var nextWebsiteCheck = Date.distantPast
+    private let retryDelays: [TimeInterval]
+    private var backupFailed = false
     private(set) var websiteUnavailable = false
     private var csrfRepair: Task<Void, Never>?
     private var preparation: Task<Void, Never>?
@@ -51,6 +55,7 @@ final class SteamWebSession: NSObject, ObservableObject {
          loadSilently: @escaping () -> [HTTPCookie]? = { nil },
          saveSilently: @escaping ([HTTPCookie]) -> Bool = { _ in false },
          fetchSessionID: @escaping (HTTPCookie) async -> HTTPCookie? = { _ in nil },
+         retryDelays: [TimeInterval] = [3, 15, 60],
          loadWorkshop: (@MainActor () async -> Bool)? = nil) {
         self.cookieStore = cookieStore
         self.defaults = defaults
@@ -60,6 +65,7 @@ final class SteamWebSession: NSObject, ObservableObject {
         self.saveSilently = saveSilently
         self.fetchSessionID = fetchSessionID
         self.loadWorkshop = loadWorkshop
+        self.retryDelays = retryDelays
     }
 
     /// Run once per launch before navigating to Steam. No background keychain
@@ -73,32 +79,86 @@ final class SteamWebSession: NSObject, ObservableObject {
         await preparation?.value
     }
 
-    /// The official site can renew a remembered Steam identity that is missing
-    /// from the community cookie jar. Opening a workshop tab only waits for local
-    /// preparation; a native subscription can join this same bounded navigation.
+    // WebKit can report logout cookie removal before the redirect finishes.
+    var logoutPending = false {
+        didSet { if logoutPending { resetRetries() } }
+    }
+
+    private var signedOut: Bool {
+        // Older builds conflated cookie loss with logout. Never undo a possible
+        // explicit logout on upgrade. Signing in again clears the flag.
+        logoutPending || (defaults.object(forKey: websiteSignedOut) as? Bool ?? defaults.bool(forKey: invalidSnapshot))
+    }
+
+    /// WebKit does not always deliver expiration notifications while asleep.
+    @MainActor
+    func resumeAfterInterruption() async {
+        await prepareForWorkshop()
+        resetRetries()
+        if backupFailed { lastObservedPair = nil }
+        await resumeRememberedSession()
+    }
+
     @MainActor
     func resumeRememberedSession() async {
         await prepareForWorkshop()
         if let websiteRecovery { await websiteRecovery.value; return }
-        let signedOut = defaults.object(forKey: websiteSignedOut) as? Bool ?? defaults.bool(forKey: invalidSnapshot)
-        guard !isAuthenticated, !signedOut, clearing.isEmpty, checkedWebsiteRevision != revision,
+        guard clearing.isEmpty, !signedOut else { return }
+        let previous = revision
+        let current = await cookieStore().allCookies()
+        guard previous == revision, clearing.isEmpty, !signedOut else { return }
+        _ = observe(current)
+        if let websiteRecovery { await websiteRecovery.value; return }
+        guard !isAuthenticated, !signedOut, Date() >= nextWebsiteCheck,
               defaults.string(forKey: lastAccount) != nil, let loadWorkshop else { return }
+        retryTask?.cancel()
+        retryTask = nil
         let generation = revision
         checks += 1
         isChecking = true
         let task = Task { @MainActor in
+            guard generation == revision, !signedOut, !isAuthenticated, clearing.isEmpty else { return }
             let loaded = await loadWorkshop()
             let cookies = await cookieStore().allCookies()
-            guard generation == revision else { return }
+            guard generation == revision, clearing.isEmpty, !signedOut else { return }
             _ = observe(cookies)
-            websiteUnavailable = !loaded && !isAuthenticated
-            if loaded { checkedWebsiteRevision = revision }
+            guard !isAuthenticated else { return }
+            websiteUnavailable = !loaded
+            // A completed navigation can still be anonymous. Bound automatic
+            // retries and permit a new check later even if WebKit stays silent.
+            if loaded { nextWebsiteCheck = Date().addingTimeInterval(60) }
+            if retryIndex < retryDelays.count {
+                let delay = retryDelays[retryIndex]
+                retryIndex += 1
+                scheduleRecovery(after: delay)
+            }
         }
         websiteRecovery = task
         await task.value
         websiteRecovery = nil
         checks -= 1
         isChecking = checks > 0
+    }
+
+    private func resetRetries() {
+        retryTask?.cancel()
+        retryTask = nil
+        retryIndex = 0
+        nextWebsiteCheck = .distantPast
+    }
+
+    private func scheduleRecovery(after delay: TimeInterval) {
+        guard loadWorkshop != nil, !signedOut, defaults.string(forKey: lastAccount) != nil else { return }
+        let generation = revision
+        retryTask?.cancel()
+        retryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, !Task.isCancelled, self.revision == generation,
+                  !self.isAuthenticated, !self.signedOut else { return }
+            self.retryTask = nil
+            self.nextWebsiteCheck = .distantPast
+            await self.resumeRememberedSession()
+        }
     }
 
     func refresh(completion: ((Bool) -> Void)? = nil) {
@@ -158,13 +218,14 @@ final class SteamWebSession: NSObject, ObservableObject {
 
     @MainActor
     func updateFromWebsite(cookies: [HTTPCookie], afterLogout: Bool) {
+        if afterLogout { logoutPending = false }
         if afterLogout && SteamSubscription.communityLoginCookie(in: cookies) == nil {
             defaults.set(true, forKey: websiteSignedOut)
             websiteUnavailable = false
             invalidateSnapshot()
             isAuthenticated = false
             steamID64 = nil
-        } else if clearing.isEmpty, SteamSubscription.authenticatedSession(from: cookies) != nil {
+        } else if clearing.isEmpty, SteamSubscription.communityLoginCookie(in: cookies) != nil {
             _ = observe(cookies)
         }
     }
@@ -174,15 +235,28 @@ final class SteamWebSession: NSObject, ObservableObject {
         let auth = SteamSubscription.authenticatedSession(from: cookies)
         let account = Self.accountID(in: cookies)
         if let account {
-            defaults.set(false, forKey: websiteSignedOut)
+            if !logoutPending { defaults.set(false, forKey: websiteSignedOut) }
             websiteUnavailable = false
             if let previous = defaults.string(forKey: lastAccount), previous != account { invalidateSnapshot() }
             defaults.set(account, forKey: lastAccount)
         }
         let login = SteamSubscription.communityLoginCookie(in: cookies)
-        if let login { lastLoginExpiry = login.expiresDate ?? .distantFuture }
-        isAuthenticated = login != nil
-        steamID64 = account
+        if let login {
+            resetRetries()
+            lastLoginExpiry = login.expiresDate ?? .distantFuture
+        } else if let expiry = lastLoginExpiry {
+            // A cookie can disappear during rotation, expiry or an XHR logout.
+            // Never replay that snapshot. Only Steam may issue a fresh session.
+            let expired = expiry <= Date()
+            let blocked = signedOut
+            invalidateSnapshot()
+            defaults.set(blocked, forKey: websiteSignedOut)
+            websiteUnavailable = false
+            Log.write("SteamWebSession: community cookie missing (expired=\(expired), signedOut=\(blocked))")
+            scheduleRecovery(after: expired ? 0 : 1)
+        }
+        if isAuthenticated != (login != nil) { isAuthenticated = login != nil }
+        if steamID64 != account { steamID64 = account }
         // Steam may deliver the login and CSRF cookies in different responses.
         // Persist each session-only cookie as it arrives, including when the
         // process closes between those responses. Keep Steam's explicit expiry.
@@ -193,7 +267,7 @@ final class SteamWebSession: NSObject, ObservableObject {
             if let persistent = HTTPCookie(properties: properties) { cookieStore().setCookie(persistent) }
         }
         if let auth {
-            if preparation != nil, maySaveLogin {
+            if preparation != nil, maySaveLogin, !logoutPending {
                 let pair = auth.cookies.map(\.value)
                 if lastObservedPair != pair {
                     lastObservedPair = pair
@@ -226,7 +300,7 @@ final class SteamWebSession: NSObject, ObservableObject {
         let current = await store.allCookies()
         guard generation == revision else { return false }
         if observe(current) != nil { return true }
-        if !interactive && defaults.bool(forKey: invalidSnapshot) { return false }
+        if !interactive && (signedOut || defaults.bool(forKey: invalidSnapshot)) { return false }
 
         let loader = VaultBox(interactive ? loadSnapshot : loadSilently)
         let snapshot: [HTTPCookie]? = await withCheckedContinuation { result in
@@ -283,7 +357,9 @@ final class SteamWebSession: NSObject, ObservableObject {
         vaultQueue.async {
             let saved = interactive ? self.saveSnapshot(cookies) : self.saveSilently(cookies)
             DispatchQueue.main.async {
-                if generation == self.revision && saved { self.defaults.removeObject(forKey: self.invalidSnapshot) }
+                guard generation == self.revision else { return }
+                self.backupFailed = !saved
+                if saved { self.defaults.removeObject(forKey: self.invalidSnapshot) }
             }
         }
     }
@@ -298,6 +374,8 @@ final class SteamWebSession: NSObject, ObservableObject {
     }
 
     private func invalidateSnapshot() {
+        resetRetries()
+        backupFailed = false
         lastObservedPair = nil
         lastLoginExpiry = nil
         revision &+= 1
@@ -362,13 +440,6 @@ extension SteamWebSession: WKHTTPCookieStoreObserver {
         let generation = revision
         cookieStore.getAllCookies { [weak self] cookies in
             guard let self, self.revision == generation, self.clearing.isEmpty else { return }
-            if let expiry = self.lastLoginExpiry, SteamSubscription.communityLoginCookie(in: cookies) == nil {
-                let expired = expiry <= Date()
-                self.defaults.set(!expired, forKey: self.websiteSignedOut)
-                self.websiteUnavailable = false
-                self.invalidateSnapshot()
-                if expired { Task { @MainActor in await self.resumeRememberedSession() } }
-            }
             _ = self.observe(cookies)
         }
     }

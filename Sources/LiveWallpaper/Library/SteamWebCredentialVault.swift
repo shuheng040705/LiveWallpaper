@@ -37,14 +37,16 @@ enum SteamWebCredentialVault {
         if dpStatus == errSecSuccess {
             if interactive {
                 // 迁移成功后清理旧文件钥匙串中的历史副本，避免双写分叉。
-                _ = deleteItem(useDataProtection: false, interactive: true)
+                _ = legacyAccess(interactive: true) { deleteItem(useDataProtection: false, interactive: true) }
             }
             return true
         }
-        if interactive && dpStatus == errSecMissingEntitlement {
-            let legacyStatus = upsert(data: data, useDataProtection: false, interactive: true)
+        if dpStatus == errSecMissingEntitlement {
+            let legacyStatus = legacyAccess(interactive: interactive) {
+                upsert(data: data, useDataProtection: false, interactive: interactive)
+            }
             if legacyStatus != errSecSuccess {
-                Log.write("SteamWebCredentialVault: Keychain save failed (\(legacyStatus))")
+                Log.write("SteamWebCredentialVault: Legacy keychain save failed (\(legacyStatus))")
             }
             return legacyStatus == errSecSuccess
         }
@@ -64,17 +66,14 @@ enum SteamWebCredentialVault {
             guard let data = result as? Data else { return nil }
             return decodeSnapshot(data)
         }
-        if !interactive {
-            if dpStatus == errSecItemNotFound { return [] }
-            Log.write("SteamWebCredentialVault: Keychain background load failed (\(dpStatus))")
-            return nil
-        }
         if dpStatus == errSecItemNotFound || dpStatus == errSecMissingEntitlement {
-            var legacyQuery = baseQuery(useDataProtection: false, interactive: true)
+            var legacyQuery = baseQuery(useDataProtection: false, interactive: interactive)
             legacyQuery[kSecReturnData as String] = true
             legacyQuery[kSecMatchLimit as String] = kSecMatchLimitOne
             var legacyResult: CFTypeRef?
-            let legacyStatus = SecItemCopyMatching(legacyQuery as CFDictionary, &legacyResult)
+            let legacyStatus = legacyAccess(interactive: interactive) {
+                SecItemCopyMatching(legacyQuery as CFDictionary, &legacyResult)
+            }
             if legacyStatus == errSecItemNotFound { return [] }
             if legacyStatus == errSecSuccess, let data = legacyResult as? Data {
                 return decodeSnapshot(data)
@@ -93,8 +92,9 @@ enum SteamWebCredentialVault {
             let mode = interactive ? "delete" : "background delete"
             Log.write("SteamWebCredentialVault: Keychain \(mode) failed (\(dpStatus))")
         }
-        guard interactive else { return dpOK }
-        let legacyStatus = deleteItem(useDataProtection: false, interactive: true)
+        let legacyStatus = legacyAccess(interactive: interactive) {
+            deleteItem(useDataProtection: false, interactive: interactive)
+        }
         let legacyOK = legacyStatus == errSecSuccess || legacyStatus == errSecItemNotFound
         if !legacyOK {
             Log.write("SteamWebCredentialVault: Keychain legacy delete failed (\(legacyStatus))")
@@ -102,12 +102,34 @@ enum SteamWebCredentialVault {
         return dpOK && legacyOK
     }
 
+    // Ad-hoc builds lack a data-protection access group. The file keychain's
+    // prompt policy is process-wide, so serialize even interactive legacy calls.
+    // Keep this scope synchronous and short. Never request UI on a failed ACL.
+    private static let legacyLock = NSLock()
+    static func legacyAccess(interactive: Bool, operation: () -> OSStatus) -> OSStatus {
+        legacyLock.lock()
+        defer { legacyLock.unlock() }
+        if interactive { return operation() }
+        var allowed: DarwinBoolean = false
+        let status = SecKeychainGetUserInteractionAllowed(&allowed)
+        guard status == errSecSuccess else { return status }
+        guard allowed.boolValue else { return operation() }
+        let disabled = SecKeychainSetUserInteractionAllowed(false)
+        guard disabled == errSecSuccess else { return disabled }
+        defer {
+            if SecKeychainSetUserInteractionAllowed(true) != errSecSuccess {
+                Log.write("SteamWebCredentialVault: could not restore keychain UI policy")
+            }
+        }
+        return operation()
+    }
+
     private static func upsert(data: Data, useDataProtection: Bool, interactive: Bool) -> OSStatus {
         let identity = baseQuery(useDataProtection: useDataProtection, interactive: interactive)
-        let attributes: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
+        var attributes: [String: Any] = [kSecValueData as String: data]
+        if useDataProtection {
+            attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        }
         let status = SecItemUpdate(identity as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
             var item = identity
@@ -131,12 +153,9 @@ enum SteamWebCredentialVault {
         if useDataProtection {
             query[kSecUseDataProtectionKeychain as String] = true
         }
-        if !interactive {
+        if useDataProtection && !interactive {
             let context = LAContext()
             context.interactionNotAllowed = true
-            // The legacy file-based keychain has a process-wide ACL prompt policy.
-            // Automatic access stays strictly in the data protection keychain with
-            // per-request no-interaction policy so background reads never pop OS ACL prompts.
             query[kSecUseAuthenticationContext as String] = context
         }
         return query

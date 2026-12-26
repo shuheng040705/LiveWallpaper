@@ -6,6 +6,7 @@ import WebKit
 final class SteamWebLoginWindowController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     static let shared = SteamWebLoginWindowController()
 
+    var isPresenting: Bool { window != nil }
     private var window: NSWindow?
     private var webView: WKWebView?
     private var pollTimer: Timer?
